@@ -289,6 +289,11 @@ func (s *Server) ensureBotDMThread(ctx context.Context, bot *bots.BotProfile) (s
 	if err != nil {
 		return "", err
 	}
+	if e := bot.ReasoningEffort; e != nil && threadshttp.IsValidReasoningEffort(*e) && s.botThreads != nil {
+		if err := s.botThreads.SetModel(ctx, tid, "", *e); err != nil {
+			log.Printf("[bots] %s: could not set the first chat's reasoning effort: %v", bot.Slug, err)
+		}
+	}
 	_, _ = s.Bots.Registry.UpdateBot(ctx, bot.ID, bots.UpdateBotInput{DmThreadID: &tid})
 	return tid, nil
 }
@@ -799,6 +804,7 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 		Data struct {
 			ThreadID            string          `json:"threadId"`
 			Model               string          `json:"model"`
+			ReasoningEffort     string          `json:"reasoningEffort"`
 			UserMessage         json.RawMessage `json:"userMessage"`
 			UserMessageMetadata json.RawMessage `json:"userMessageMetadata"`
 			Source              json.RawMessage `json:"source"`
@@ -857,6 +863,12 @@ func (s *Server) handleBotRoomSend(msg []byte) bool {
 		}
 		if db := s.DB(); db != nil {
 			_, _ = db.ExecContext(ctx, `UPDATE "chat_threads" SET "model" = ? WHERE "id" = ? AND COALESCE("model", '') != ?`, model, f.Data.ThreadID, model)
+		}
+	}
+
+	if effort := strings.TrimSpace(f.Data.ReasoningEffort); threadshttp.IsValidReasoningEffort(effort) {
+		if db := s.DB(); db != nil {
+			_, _ = db.ExecContext(ctx, `UPDATE "chat_threads" SET "reasoning_effort" = ? WHERE "id" = ? AND COALESCE("reasoning_effort", '') != ?`, effort, f.Data.ThreadID, effort)
 		}
 	}
 
@@ -1024,6 +1036,21 @@ func botLaneUserMessage(opts bots.StartBotTurnOpts) *jsonx.Object {
 	return um
 }
 
+// The bot's choice wins, including Off. Automatic follows the visible room
+// each turn, even for an old lane with a different default of its own.
+func (h *serverBotHost) botTurnEffort(ctx context.Context, opts bots.StartBotTurnOpts) string {
+	if e := opts.ReasoningEffort; e != nil && threadshttp.IsValidReasoningEffort(*e) {
+		return *e
+	}
+	if db := h.s.DB(); opts.RoomThreadID != "" && db != nil {
+		var e sql.NullString
+		if err := db.QueryRowContext(ctx, `SELECT "reasoning_effort" FROM "chat_threads" WHERE "id" = ?`, opts.RoomThreadID).Scan(&e); err == nil && threadshttp.IsValidReasoningEffort(e.String) {
+			return e.String
+		}
+	}
+	return ""
+}
+
 func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurnOpts) error {
 	if h.s.Threads == nil {
 		return fmt.Errorf("threads service unavailable")
@@ -1055,6 +1082,9 @@ func (h *serverBotHost) StartBotTurn(ctx context.Context, opts bots.StartBotTurn
 	data := jsonx.NewObject()
 	data.Set("threadId", opts.ThreadID)
 	data.Set("model", model)
+	if effort := h.botTurnEffort(ctx, opts); effort != "" {
+		data.Set("reasoningEffort", effort)
+	}
 	if opts.UserText != "" {
 		data.Set("userMessage", botLaneUserMessage(opts))
 	} else {
