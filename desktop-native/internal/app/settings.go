@@ -27,6 +27,10 @@ import (
 
 // settingsWindow is the Settings window's state.
 type settingsWindow struct {
+	// unsetNum is what a number's field shows while its setting is 0, "none
+	// set": the value in force.
+	unsetNum map[string]float64
+
 	m2SelRadius float32 // m2: sSelect trigger radius when not swCardRadius
 	win         *mygo.Window
 	opening     bool
@@ -63,7 +67,9 @@ type settingsWindow struct {
 	// prefs yet, the tab it last saw, and a row to bring into view.
 	foldOpen, foldInit bool
 	foldTab            string
+	counted            string // the section analytics last counted
 	navReveal          bool
+	navFolding         bool // that fold is on its way: no row in it slides
 
 	toolPick, visionPick modelPick
 	skillPick            modelPick // Chat → Tools: chat.skillModel
@@ -174,8 +180,8 @@ type settingsTab struct {
 // name, empty where the Electron build hardcodes it.
 var settingsTabs = []settingsTab{
 	{"general", "settings.general.title", "General", snCog},
-	{"providers", "settings.providers.title", "Providers", snBot},
-	{"agents", "settings.agents.title", "Agents", snGitBranch},
+	{"providers", "settings.providers.title", "Providers", snCloud},
+	{"agents", "settings.agents.title", "Agents", snBot},
 	{"channels", "settings.channels.title", "Channels", snRadio},
 	{"workspace", "workspace.title", "Projects", snFolderOpen},
 	{"git", "settings.git.title", "Git", snGitCommit},
@@ -206,7 +212,7 @@ var settingsTabs = []settingsTab{
 	{"secrets", "settings.secrets.title", "Secrets", snKeyRound},
 	{"data", "settings.data.title", "Data", snHardDrive},
 	{"personal", "settings.personal.title", "Personal agent", d6UserRoundCheck}, // d6_settings.go
-	{"bots", "settings.bots.title", "Bots & rooms", snBot},                      // settings_bots.go
+	{"bots", "settings.bots.title", "Bots & rooms", snMessagesSquare},           // settings_bots.go
 	{"permissions", "settings.permissions.title", "Permissions", snShield},
 	{"usage", "settings.usage.title", "Usage", snChartColumn},
 	{"about", "settings.about.title", "About", snInfo},
@@ -281,7 +287,7 @@ func settingsMatch(t settingsTab, query string) bool {
 // showSettings opens the Settings window on tab (or keeps its tab when
 // empty), or brings it forward when it is open.
 func (a *App) showSettings(tab, anchor string) {
-	if a.rc.dock { // the remote chat's window, one a computer
+	if a.rc.dock && a.rc.machine == "" { // the remote chat's window, one a computer
 		if k := a.rc.parent.rcKid(a.rc.host); k != nil {
 			k.showSettings(tab, anchor)
 		}
@@ -349,6 +355,10 @@ func (a *App) openSettingsWindow() {
 			// colors, not the system's black or white ones (Discord: Xylo).
 			StateKey:          "settings",
 			HideWindowButtons: !mac,
+			// Never full screen: kept with its place, it came back filling
+			// the screen each time Settings opened, and read as a second
+			// Alma (alma-releases#939).
+			DisableFullScreen: true,
 		}
 		a.gb1Pageview("/settings") // gb1_analytics.go
 		if mac {
@@ -365,6 +375,18 @@ func (a *App) openSettingsWindow() {
 		w.OnClose(func(*mygo.CloseEvent) { a.saveSettings() })
 		w.OnClosed(func() { a.update(a.swClosed) })
 	})
+}
+
+// settingsParent is the window a system dialog of a settings page belongs
+// to. Windows brings a dialog's owner to the front as the dialog goes: owned
+// by the main window it put that one over Settings, which looked closed, the
+// edit in it never saved (GitHub: alma-releases#1204). On the Mac the panel
+// slid out of the window behind.
+func (a *App) settingsParent() *mygo.Window {
+	if a.sw.win != nil {
+		return a.sw.win
+	}
+	return a.win
 }
 
 // closeSettings is handleCloseWindow; an edit not written yet is written
@@ -507,6 +529,7 @@ var settingsDefaults = map[string]any{
 
 	"general.herdrNewWorkspacesOnTui": false,   // send-skill.ts newWorkspacesOnTui: Herdr Core first
 	hiddenFeaturesPath:                []any{}, // features_shown.go: everything shows
+	ibxDailyPath:                      "",      // ibx_daily.go: no reminder
 
 	"general.chatNotifications":   true,   // d1_herdr_notify.go: default on (Discord: watsonldac)
 	"general.herdrNotifications":  true,   // d1_herdr_notify.go: default on
@@ -678,6 +701,10 @@ func (a *App) SettingsView(c *ui.Context) {
 	if !a.swTabShown(s.tab) { // a macOS-only section asked for elsewhere
 		s.tab = "general"
 	}
+	if s.tab != s.counted { // once a visit, by the section's id
+		s.counted = s.tab
+		a.gb1Track("settings_section_viewed", map[string]any{"section": s.tab}) // gb1_analytics.go
+	}
 	if c.Shortcut(0, ui.KeyEscape) && !s.anySelectOpen() && !a.w7PlSettingsModalOpen() {
 		if s.search != "" {
 			s.search = "" // Esc ends a search before it closes the window
@@ -799,9 +826,14 @@ func (a *App) settingsNavRow(c *ui.Context, p *theme.Palette, t settingsTab) {
 		Gap(mgNavGap).AlignItems(ui.Center).Label(name)
 	fg, ic := p.SidebarForeground, p.MutedForeground
 	switch {
-	case w3On() && active: // the retro looks keep their own selected row
-		sbOnLook(b, p)
-		fg, ic = p.Foreground, p.Foreground
+	case (w3On() || s.navFolding) && active: // the retro looks keep their own selected row, and one that folds has its ground on it
+		if qq2006On() {
+			fg = w3SideRow(c, b, true, p.Foreground)
+			ic = fg
+		} else {
+			sbOnLook(b, p)
+			fg, ic = p.Foreground, p.Foreground
+		}
 	case s.glide.row(b, active) || active: // the sliding selection is under it (mg_glide.go)
 		fg, ic = p.Foreground, p.Foreground
 	case b.Hovered():
@@ -832,6 +864,11 @@ func (a *App) settingsNavRow(c *ui.Context, p *theme.Palette, t settingsTab) {
 		if t.id != s.tab {
 			a.provSortAfresh(t.id) // settings_providers_models.go
 		}
+		if t.id == s.tab {
+			if sub := a.settingsSubOf(t.id); sub != nil {
+				sub.back()
+			}
+		}
 		s.tab = t.id
 		a.settingsTab = t.id
 		if a.swTree() == nil {
@@ -848,6 +885,10 @@ func (a *App) settingsMain(c *ui.Context, p *theme.Palette) {
 			cur = t
 		}
 	}
+	sub, view := a.settingsSubOf(s.tab), s.tab
+	if sub != nil {
+		view += "/" + sub.key
+	}
 	ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 		// Header: the section's icon and name. The window's buttons
 		// sit over its right end on Windows and Linux, so it keeps
@@ -860,18 +901,34 @@ func (a *App) settingsMain(c *ui.Context, p *theme.Palette) {
 			ui.Row(c).Gap(mgCrumbGap).AlignItems(ui.Center).Height(swTitleLH).Children(func() {
 				ui.Text(c, i18n.T("settings.title", "Settings")).FontSize(13.5).LineHeight(swTitleLH / 13.5).TextColor(p.MutedForeground).MaxLines(1)
 				ui.Text(c, "/").FontSize(13.5).LineHeight(swTitleLH / 13.5).TextColor(p.Scrollbar).MaxLines(1)
-				ui.Text(c, cur.name()).FontSize(13.5).FontWeight(600).LineHeight(swTitleLH / 13.5).TextColor(p.Foreground).MaxLines(1).Ellipsis("…")
+				name := cur.name()
+				if sub != nil { // a bot's page: the section takes you back
+					b := ui.ButtonBase(c.Key("crumb-back")).Label(name)
+					fg := p.MutedForeground
+					if b.Hovered() {
+						fg = p.Foreground
+					}
+					b.Children(func() {
+						ui.Text(c, name).FontSize(13.5).LineHeight(swTitleLH / 13.5).TextColor(fg).MaxLines(1)
+					})
+					if b.Clicked() {
+						sub.back()
+					}
+					ui.Text(c, "/").FontSize(13.5).LineHeight(swTitleLH / 13.5).TextColor(p.Scrollbar).MaxLines(1)
+					name = sub.name
+				}
+				ui.Text(c, name).FontSize(13.5).FontWeight(600).LineHeight(swTitleLH / 13.5).TextColor(p.Foreground).MaxLines(1).Ellipsis("…")
 			})
 		})
 		a.w3SettingsStrip(c, p) // w3_settings.go
-		sc := ui.Scroll(c.Key("settings-content-" + s.tab)).Grow(1)
+		sc := ui.Scroll(c.Key("settings-content-" + view)).Grow(1)
 		if b := sc.Bounds(); b.H > 0 {
 			s.pageTop = b.Y // a page that fills the window (Providers) stops at its bottom
 		}
 		sc.Children(func() {
 			page := ui.Column(c).Padding(sgPageTop, sgPagePadX, sgPagePadY, sgPagePadX)
-			if s.viewTab != s.tab {
-				s.viewTab = s.tab
+			if s.viewTab != view {
+				s.viewTab = view
 				page.Jump(viewInKey{}, 0)
 			}
 			mgViewIn(page)

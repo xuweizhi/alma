@@ -185,6 +185,13 @@ func (a *App) persMainSet(id string, err error) {
 		s.id = id
 		a.sbTouch()
 	}
+	// Alma's own bot talks in her main conversation. Until the bots were
+	// read again hers was still the chat before, and the new one offered
+	// no /new (GitHub: #1768).
+	if b := a.botDefault(); b != nil && id != "" && (b.DmThreadID == nil || *b.DmThreadID != id) {
+		b.DmThreadID = &id
+		a.botsChanged()
+	}
 }
 
 // persNewMain starts a new main conversation: a new thread, made main,

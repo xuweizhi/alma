@@ -70,19 +70,19 @@ func x1DiffOffsets(st *w6DiffState, w, adv float32) []float32 {
 }
 
 // x1DiffWrapped draws st's lines wrapped, building only the visible rows.
-func x1DiffWrapped(c *ui.Context, st *w6DiffState, gutter float32,
+func x1DiffWrapped(c *ui.Context, st *w6DiffState, maxRows int, gutter float32,
 	look func(w6DiffLine) (ui.Color, ui.Color, ui.Color),
 	number func(*ui.Context, w6DiffLine, ui.Color) ui.Element,
 	spans func(int) []ui.Span,
 	mono func(ui.Element) ui.Element) {
 	n := len(st.lines)
-	sc := ui.Scroll(c.Key("w6-diff-sc")).Height(w6DiffMaxRows * w6DiffRow).FillWidth().TrackScroll(&st.scroll)
+	sc := ui.Scroll(c.Key("w6-diff-sc")).Height(float32(maxRows) * w6DiffRow).FillWidth().TrackScroll(&st.scroll)
 	vp := sc.Bounds()
 	viewH := vp.H
 	if viewH <= 0 {
-		viewH = w6DiffMaxRows * w6DiffRow
+		viewH = float32(maxRows) * w6DiffRow
 	}
-	textW := max(vp.W-gutter, 1)
+	textW := max(vp.W-gutter-w6DiffPad, 1)
 	if vp.W <= 0 {
 		textW = 0 // first frame: one row each until the width is known
 	}
@@ -107,7 +107,7 @@ func x1DiffWrapped(c *ui.Context, st *w6DiffState, gutter float32,
 				l := st.lines[i]
 				lc := c.Key(i)
 				bg, gut, fg := look(l)
-				ui.Row(lc).Absolute().Left(0).Right(0).Top(off[i]).Height(off[i+1] - off[i]).AlignItems(ui.Stretch).Background(bg).Children(func() {
+				ui.Row(lc).Absolute().Left(0).Right(0).Top(off[i]).Height(off[i+1] - off[i]).Gap(w6DiffPad).AlignItems(ui.Stretch).Background(bg).Children(func() {
 					number(lc, l, fg).Shrink(0).Background(gut)
 					t := mono(ui.RichText(lc, spans(i)...)).Grow(1).Shrink(1).MinWidth(0).Selectable()
 					z5DiffSelRow(st, i, t)

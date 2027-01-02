@@ -26,28 +26,28 @@ func TestHdcChanges(t *testing.T) {
 	}
 	// Each change keeps its text, for the diff the card shows.
 	changes := map[string][]hdcChange{
-		"/r/a.go": {{"a\nb", "a\nc\nd"}, {"d", ""}},
-		"/r/b.go": {{"", "1\n2\n3\n"}},
-		"x/y.ts":  {{"old", "new\nmore"}},
-		"z.md":    {{"", "hi"}},
+		"/r/a.go": {{old: "a\nb", new: "a\nc\nd"}, {old: "d"}},
+		"/r/b.go": {{new: "1\n2\n3\n", at: diffAt{whole: true}}},
+		"x/y.ts":  {{old: "old", new: "new\nmore"}},
+		"z.md":    {{new: "hi", at: diffAt{whole: true}}},
 	}
 	for _, f := range h.files {
 		w := changes[f.path]
 		if len(f.changes) != len(w) {
-			t.Errorf("%s changes %q, want %q", f.path, f.changes, w)
+			t.Errorf("%s changes %+v, want %+v", f.path, f.changes, w)
 			continue
 		}
 		for i := range w {
 			if f.changes[i] != w[i] {
-				t.Errorf("%s change %d = %q, want %q", f.path, i, f.changes[i], w[i])
+				t.Errorf("%s change %d = %+v, want %+v", f.path, i, f.changes[i], w[i])
 			}
 		}
 	}
 	// A patch's hunks split at @@, context lines on both sides.
 	var hp hdcChanges
 	hp.add(&herdr.ToolCall{Name: "apply_patch", Input: map[string]any{"input": "*** Begin Patch\n*** Update File: a.go\n@@ func a\n keep\n-x\n+y\n@@ func b\n-p\n+q\n*** End Patch"}})
-	if got := hp.files[0].changes; len(got) != 2 || got[0] != (hdcChange{"keep\nx", "keep\ny"}) || got[1] != (hdcChange{"p", "q"}) {
-		t.Errorf("patch hunks %q", got)
+	if got := hp.files[0].changes; len(got) != 2 || got[0] != (hdcChange{old: "keep\nx", new: "keep\ny"}) || got[1] != (hdcChange{old: "p", new: "q"}) {
+		t.Errorf("patch hunks %+v", got)
 	}
 	if got := hdcRelPath("/r/x/a.go", "/r"); got != "x/a.go" {
 		t.Errorf("rel %q", got)

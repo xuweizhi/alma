@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
+	"time"
 )
 
 // CardShare describes a card published to share.alma.now (or a self-hosted
@@ -182,46 +181,41 @@ func (c *Client) UpdateCardShareConfig(ctx context.Context, req CardShareConfigU
 	return &out, nil
 }
 
-// CardHTTPDo sends a cards API request against an arbitrary server base +
-// http.Client (used for remote computer Herdr panes).
-func CardHTTPDo(ctx context.Context, base string, hc *http.Client, method, path string, body, out any) error {
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	var rd io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		rd = bytes.NewReader(b)
-	}
-	u := strings.TrimRight(base, "/") + path
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+// cardExportMax is over a whole bundle (15 MiB) with its files inlined.
+const cardExportMax = 32 << 20
+
+// ExportCard is a card as one HTML file that needs no server: its pictures
+// and other files are in it.
+func (c *Client) ExportCard(ctx context.Context, req CardShareReq) ([]byte, error) {
+	body, err := json.Marshal(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := hc.Do(req)
+	// It may come over a slow line, which the client's own limit is not for.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+"/api/cards/export", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	h := *c.HTTP
+	h.Timeout = 0
+	resp, err := h.Do(r)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var e struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &e)
-		if e.Error != "" {
-			return &Error{Status: resp.StatusCode, Message: e.Error}
-		}
-		return &Error{Status: resp.StatusCode, Message: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, cardExportMax+1))
+	if err != nil {
+		return nil, err
 	}
-	if out != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, out)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		msg, code := parseAPIError(b)
+		return nil, &Error{Status: resp.StatusCode, Message: msg, Code: code}
 	}
-	return nil
+	if len(b) > cardExportMax {
+		return nil, &Error{Status: http.StatusRequestEntityTooLarge, Message: "The file is too large"}
+	}
+	return b, nil
 }

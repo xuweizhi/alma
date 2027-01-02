@@ -128,11 +128,13 @@ import (
 	"github.com/yetone/alma/server-go/internal/promptopt"
 	"github.com/yetone/alma/server-go/internal/prompts"
 	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/quotas"
 	"github.com/yetone/alma/server-go/internal/proxy"
 	"github.com/yetone/alma/server-go/internal/ptchost"
 	"github.com/yetone/alma/server-go/internal/ptcstats"
 	"github.com/yetone/alma/server-go/internal/raftbridge"
 	"github.com/yetone/alma/server-go/internal/rearview"
+	"github.com/yetone/alma/server-go/internal/recruit"
 	"github.com/yetone/alma/server-go/internal/refs"
 	"github.com/yetone/alma/server-go/internal/remotehosts"
 	"github.com/yetone/alma/server-go/internal/router"
@@ -232,6 +234,7 @@ type Server struct {
 	Plugins   *plugins.Service // B94
 	Health    *health.Service
 	soulGrow  *soulgrow.Service
+	recruits  *recruit.Service
 	smartAlma *smartclassify.Service
 	SettingsW *wshub.Channel
 	SmallWS   *smallws.Hubs // G9: /ws/memory, /ws/skills, /ws/mcp-resources, /ws/debug-sse (nil: Node's)
@@ -306,6 +309,8 @@ type Server struct {
 	termWS        *terminal.WS
 	herdrRem      *herdrremote.Service // /api/herdr-remote/ (its HTTP route is in the registry; the socket is matched below)
 	herdrSvc      *herdr.Service       // /api/herdr/ file routes, and /ws/herdr while Node is idle (G57)
+	inbox         *inboxHub            // what to decide and to read, over every chat (docs/inbox.md)
+	quotasSvc     *quotas.Service      // /api/quotas/* and local coding-agent quota snapshots for Herdr failover
 	Cards         *cards.Service       // shareable artifact cards (/api/cards/*)
 	herdrRT       *herdr.Runtime       // G136: herdr on Go (ALMA_GO_HERDR=1)
 	su            selfUpdateState      // G182: the self-updater in Go
@@ -315,6 +320,7 @@ type Server struct {
 
 	// G162: boards on Go (with herdr).
 	boards             *board.Service
+	paneMeters         paneMeters                // what cards' agents have spent (autopilot's cost limit)
 	cuDriver           *computeruse.Driver       // G147: herdr open-url's windows, from the screen helper
 	pipStack           *pip.Service              // G164: the PiP stack (nil: Node's)
 	pipCU              *recorder.CUDaemon        // G164: the PiP pump's daemon client
@@ -330,6 +336,7 @@ type Server struct {
 	analysis           *toolanalysis.Bridge      // the turns' auto tool selection (toolanalysis.NodeBridgePath)
 	titles             *threadshttp.Service      // go-bridge(title): threadshttp.TitleSchedulePath
 	botThreads         *threadshttp.Service      // initBots: reviveBotDM
+	herdrRecruits      *herdr.Runtime            // recruitIn
 	botNewChatMu       sync.Mutex                // newBotChat: one at a time
 	afterTurn          *afterturn.Service        // G5c: a Go turn's after-turn pipelines
 	toolGroupSummaries *toolgroupsummary.Service // persisted human-readable step summaries (Alma + Herdr)
@@ -652,7 +659,10 @@ func New(cfg Config) *Server {
 	if !nodebridge.SyncHubsOwned() { // G8 kill switch: Node's frames come through the upstream
 		s.SettingsW.Upstream = func() string { return "ws://" + s.Child.Addr() + "/ws/settings" }
 	}
-	s.Settings = &settings.Service{DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW, OnWrite: s.Health.Invalidate}
+	s.Settings = &settings.Service{DB: s.DB, Bridge: s.Bridge, Channel: s.SettingsW, OnWrite: func() {
+		s.Health.Invalidate()
+		s.inboxSettingsWritten()
+	}}
 	s.SettingsW.OnClientMessage = s.Settings.OnClientMessage
 	s.SettingsW.OnUpstreamMessage = func(msg []byte) bool {
 		s.onNodeSettingsSync(msg)
@@ -685,6 +695,7 @@ func New(cfg Config) *Server {
 		set:     s.limitResumeSet,
 		unset:   s.limitResumeUnset,
 	}
+	s.inbox = s.newInbox()
 	s.Threads.OnBroadcast = func(frame []byte) {
 		todoStore.Observe(frame)
 		if s.Heartbeat != nil {
@@ -700,6 +711,11 @@ func New(cfg Config) *Server {
 		s.limitResume.observe(frame)  // limitresume.go
 		s.TeamHost.ThreadEvent(frame) // G283: the members, while Node is idle
 		s.idleThreadHookEvent(frame)  // file-based thread.created/deleted while Node is idle
+		if s.Archive != nil && r.Enabled(archiver.Group) {
+			s.Archive.Observe(frame) // a deleted or incognito chat keeps no archive
+		}
+		s.inbox.threadEvent(frame)
+		s.chromeTurnOver(frame)
 	}
 	s.Threads.HiddenThread = s.lanes.Has    // after OnBroadcast: the orchestrator above hears a lane, no client does
 	s.Threads.LiveRooms = func() []string { // a room's members think in their lanes: it has no turn of its own
@@ -719,6 +735,7 @@ func New(cfg Config) *Server {
 		q.Subscribe(func(ev []byte) {
 			go s.pushQuestion(ev)
 		})
+		q.Subscribe(func(ev []byte) { s.inbox.asked("question", ev) })
 		s.Questions = q
 		r.HandleWS(mobilerelay.HandoffQuestionWSPath, userquestion.Group, http.HandlerFunc(s.serveQuestionsWS))
 	}
@@ -733,6 +750,7 @@ func New(cfg Config) *Server {
 				return waiting
 			}
 		}
+		s.Approvals.Subscribe(func(ev []byte) { s.inbox.asked("approval", ev) })
 		r.HandleWS(mobilerelay.HandoffApprovalWSPath, toolapproval.Group, http.HandlerFunc(s.serveApprovalsWS))
 	}
 	// The tool cookie jar: its routes, and the headless WebFetch/WebSearch
@@ -891,7 +909,7 @@ func New(cfg Config) *Server {
 		if r.Enabled(acphost.Group) {
 			s.ACP = acphost.New(acphost.Deps{Hooks: acpHooks{s}, Threads: s.Threads, DB: s.DB,
 				APIPort: strconv.Itoa(cfg.PublicPort), Stderr: os.Stderr, Questions: s.Questions, Approvals: s.Approvals, Secrets: s.acpSecrets,
-				LiveTurn: tr.StreamingTurn})
+				LiveTurn: tr.StreamingTurn, Say: s.acpSay})
 		}
 		tr.ACP = func() turns.ACPHost {
 			if s.ACP == nil {
@@ -1035,7 +1053,7 @@ func New(cfg Config) *Server {
 	threadlabels.Register(r, s.DB, s.settingsChannel())
 	ths := &threadshttp.Service{DB: s.DB, ThreadSync: s.Bridge.ThreadSync, Node: s.Bridge.ThreadsRT, NodeLong: s.Bridge.ThreadsRTLong, Tasks: s.agentTasks,
 		DataDir: s.cfg.DataDir, PublicPort: s.cfg.PublicPort, Production: childEnvValue(s.cfg.Child.Env, "NODE_ENV") == "production",
-		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add}
+		ThreadBotAuthor: s.botAuthorForThread, BotAuthorByID: s.botAuthorByID, SideChatCreated: s.sideChats.Add}
 	ths.SnapshotWidget = func(ctx context.Context, threadID, existingID, filePath, title, desc string, assets []string) (string, int, string, string, string, error) {
 		if s.Cards == nil {
 			return "", 0, "", "", "", errors.New("cards service unavailable")
@@ -1047,6 +1065,10 @@ func New(cfg Config) *Server {
 		return rec.ID, rec.Version, rec.Title, rec.Description, rewrittenHTML, nil
 	}
 	s.trash = ths
+	if r.Enabled(archiver.Group) { // a chat gone for good, or back from Recently Deleted
+		ths.ArchiveForget = func(ids ...string) { s.Archive.Forget(ids...) }
+		ths.ArchiveSoon = func(id string) { s.Archive.ArchiveThread(id) }
+	}
 	if threadshttp.WorktreeCleanupInGo() {
 		ths.RemoveWorktree = workspaces.RemoveWorktree // G336
 	}
@@ -1077,6 +1099,9 @@ func New(cfg Config) *Server {
 			ths.CompactManual = s.compactManualGo // G454
 		}
 		ths.BusyIDs = s.Threads.BusyIDs       // B29: batch delete
+		ths.StopNodeLess = func(id string) bool {
+			return s.Threads.HasNodeLessTurn(id) && s.Threads.Stop(id)
+		}
 		ths.BeginWrite = s.Threads.BeginWrite // B30: the notice row
 		ths.NodeIdle = func() bool { return s.Bridge.Idle != nil && s.Bridge.Idle() }
 		// B26: GET while a Go turn generates. G27: also while the idle
@@ -1415,7 +1440,7 @@ func New(cfg Config) *Server {
 			}
 			return turnrefs.ResolveWith(ctx, db, uri, full, s.Settings.ManagedAgents)
 		},
-		FileTree: func(ctx context.Context, p string) ([]any, bool, error) { // G324
+		FileTree: func(ctx context.Context, p string, hidden bool) ([]any, bool, error) { // G324
 			db := s.DB()
 			if db == nil {
 				return nil, false, httpx.ErrDefer
@@ -1425,7 +1450,7 @@ func New(cfg Config) *Server {
 			} else if h != "" {
 				return nil, true, nil
 			}
-			t, ok := workspaces.Tree(p, false)
+			t, ok := workspaces.Tree(p, hidden)
 			if !ok {
 				return []any{}, false, nil
 			}
@@ -1436,7 +1461,7 @@ func New(cfg Config) *Server {
 		return genSmallText(ctx, refsGen, s.DB, system, prompt, "", "[References] generateSmallText failed")
 	}
 	s.Refs.Register(r)
-	s.Archive = &archiver.Service{DB: s.DB, Dir: s.archiveDir} // B54
+	s.Archive = &archiver.Service{DB: s.DB, Dir: s.archiveDir, OwnDir: s.ownArchiveDir()} // B54
 	s.Archive.Register(r)
 	s.UsageMig = &usage.Migrator{DB: s.DB, ThreadSync: s.Bridge.ThreadSync} // B55
 	s.UsageMig.Register(r)
@@ -1458,6 +1483,14 @@ func New(cfg Config) *Server {
 			}
 			return s.automatedTurnModel(ctx, db, threadID, "PromptOptimize", preferred, threadModel)
 		},
+		ListModels: func(ctx context.Context) []string {
+			db := s.DB()
+			if db == nil {
+				return nil
+			}
+			ms, _ := enabledModelStrings(ctx, db)
+			return ms
+		},
 	}).Register(r)
 	(&livetranslate.Service{DB: s.DB, Gen: &toolgen.Service{DB: s.DB, Net: &providers.Streamer{DB: s.DB, ResolveSystemProxy: s.systemProxy}}}).Register(r) // G192
 	(&cloudstt.Service{DB: s.DB, Resolve: s.systemProxy}).Register(r)                                                                                      // G193
@@ -1478,6 +1511,10 @@ func New(cfg Config) *Server {
 		wss.RemoteGit = s.remoteFS.GitSpawner // G378: remote workspaces' git over ssh
 		wss.RemoteTree = s.herdrRemoteTree    // G379: their file tree from the host's daemon
 		wss.RemoteCall = s.remoteFS.Call      // G380: their file reads (stat, readFile)
+	}
+	wss.Machine = func(machine, line string, timeoutS int) (int, []byte, error) { // the git of a folder on one of hc's machines
+		res, err := s.herdrSvc.MachineRun(machine, line, timeoutS)
+		return res.Code, res.Stdout, err
 	}
 	wss.Register(r)
 	s.Workspaces = wss
@@ -1536,6 +1573,11 @@ func New(cfg Config) *Server {
 		return s.Bridge.HerdrLater(ctx, o)
 	}, Transcript: s.Bridge.HerdrTranscript, Hub: s.Bridge.HerdrB88, DB: s.DB, Idle: s.herdrIdle, SysInfo: s.herdrSysInfo(), StepSummaries: s.toolGroupSummaries} // G22: Idle; G120: SysInfo
 	s.herdrSvc.RemoteTree = s.herdrRemoteTree // G312
+	s.herdrSvc.FromPhone = func(r *http.Request) bool {
+		// Not mobilerelay.FromPhone: a paired desktop comes through the same
+		// tunnels as a phone, and shows this computer's chats.
+		return isPhoneRequest(r.Header) || s.revoked(r.Context(), r.Header)
+	}
 	// G136: the runtime first, so Register adds the routes it answers
 	// (G150: they were left to Node before).
 	s.herdrRT = s.herdrGoRuntime(herdr.RuntimeOptions{})
@@ -1588,6 +1630,11 @@ func New(cfg Config) *Server {
 			Questions: s.Questions,
 			Approvals: s.Approvals,
 			Pushed:    pushed,
+			Sent: func(f *jsonx.Object) {
+				if s.inbox != nil {
+					s.inbox.phones.pushed(f)
+				}
+			},
 		})
 		if relaySyncOn(r) {
 			s.RelaySync = s.newRelaySyncer(cfg.PublicPort) // G37: relay.go
@@ -1756,6 +1803,7 @@ func New(cfg Config) *Server {
 	s.legionGoRegister(r)
 	// G162: boards, over G151/G152's idle board readers.
 	s.boardGoRegister(r)
+	s.inbox.register(r)
 	mobilerelay.Register(r, &mobilerelay.Service{Settings: s.Settings, Live: s.mobileRelayLive, Relay: s.Relay, OAuth: s.RelayOAuth,
 		Phones: &mobilerelay.Phones{ // B82
 			IsPhone: func(r *http.Request) bool { return isPhoneRequest(r.Header) },
@@ -1821,6 +1869,9 @@ func New(cfg Config) *Server {
 				return "", errors.New("herdr service unavailable")
 			}
 			return s.herdrSvc.VerifySentFile(ctx, pane, rawPath)
+		},
+		HerdrSentFar: func(ctx context.Context, pane, rawPath string) (string, func(http.ResponseWriter, *http.Request, string), error) {
+			return s.herdrSvc.SentOnMachine(ctx, pane, rawPath)
 		},
 		Broadcast: func(ctx context.Context, typ string, data any) error {
 			if s.Threads == nil {
@@ -1907,7 +1958,8 @@ func New(cfg Config) *Server {
 	claudeSvc.Register(r)
 	acpSvc := &acproutes.Service{Host: acpsession.DefaultHost()}
 	acpSvc.Register(r) // G186
-	s.quotas(claudeSvc, acpSvc).Register(r)
+	s.quotasSvc = s.quotas(claudeSvc, acpSvc)
+	s.quotasSvc.Register(r)
 	copilotSvc := &copilot.Service{DataDir: s.cfg.DataDir, DB: s.DB}
 	if r.Enabled(copilot.Group) {
 		s.Copilot = copilotSvc
@@ -2233,7 +2285,8 @@ func New(cfg Config) *Server {
 			return s.memories.Related(ctx, query)
 		},
 		GoHerdrAvailable: s.herdrGoCoding, GoHerdrChats: s.herdrGoChats, // G143
-		AutoResumeOn: func(ctx context.Context) bool { return autoResumeUsageLimitStored(ctx, s.DB()) }}
+		AutoResumeOn: func(ctx context.Context) bool { return autoResumeUsageLimitStored(ctx, s.DB()) },
+		LastSaid:     s.lastSaid, NewTopicChat: s.newTopicChat}
 	s.Personal = &personal.Service{Node: personalHost, Idle: s.personalIdle} // G22
 	// G38a: the agent Go attaches at a lazy boot (g38_personal.go).
 	personalHost.Pending, personalHost.Idle = s.Personal.Pending, s.nodeIdle
@@ -2488,6 +2541,8 @@ func New(cfg Config) *Server {
 	s.MemSleep = &memories.Sleep{Gen: memGen, NodeMerge: s.Bridge.MemorySleepMerge, Event: s.memorySleepEvent} // B76
 	s.soulGrow = s.newSoulGrowth()
 	soulgrow.Register(r, s.soulGrow)
+	s.recruits = s.newRecruit()
+	recruit.Register(r, s.recruits)
 	// go-bridge(memory-status): readiness answered in Go once Node's memory
 	// service said it initialized (ALMA_NODE_MEMORY_STATUS=1: always Node).
 	memRebuild := &memories.Rebuild{
@@ -2913,6 +2968,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.lazyBoot(ctx) // G19: start Node now only when this launch needs it
 	s.bootPending.Store(false)
 	s.parkerStart(ctx)  // G245: an unused Node is parked again
+	s.inbox.start(ctx)  // before the terminals are heard
 	s.herdrGoStart(ctx) // G136
 	s.resumeRoomLanes(ctx)
 	if s.swarms != nil {
@@ -2979,6 +3035,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	if s.Registry.Enabled(soulgrow.Group) && s.soulGrow != nil {
 		go s.soulGrow.RunScheduler(ctx, s.goReady)
+	}
+	if s.Registry.Enabled(bots.Group) && s.recruits != nil {
+		go s.recruits.RunScheduler(ctx, s.goReady)
 	}
 	if s.trash != nil && s.Registry.Enabled(threadshttp.Group) {
 		go s.trash.RunAutoArchive(ctx, s.goReady, func(ctx context.Context) (float64, error) {
@@ -3106,6 +3165,9 @@ func (s *Server) stopServices(budget time.Duration) {
 			delete(pending, name)
 			mu.Unlock()
 		}()
+	}
+	if s.inbox != nil {
+		s.inbox.stop() // what is taken back from here on was not answered
 	}
 	stop("bun", s.Bun.Close)         // a bun child outlives nothing it was started for
 	stop("shells", turns.KillShells) // Go-run Bash shells end with the app, as Node's did

@@ -261,7 +261,7 @@ func (a *App) ux17EditorCrumb(c *ui.Context, p *theme.Palette, path string) {
 		tip += "  " + kbLabel(v)
 	}
 	b := ui.ButtonBase(c.Key("cv-open-editor")).AlignItems(ui.Center).Label(tip).Tooltip(tip).Shrink(0)
-	l := a.cvMetaLook() // chatview_title.go: a tool's box in the title strip
+	l := a.cvMetaLook(c) // chatview_title.go: a tool's box in the title strip
 	fg := l.button(b, p, false)
 	size, top := l.icon, l.iconTop
 	if !l.strip {

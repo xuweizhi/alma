@@ -28,6 +28,7 @@ type hdsListMemo struct {
 	shown hdsUnreadMemo
 	sec   hdsSecMemo
 	times hdsTimesMemo
+	once  hdsOnceMemo // All computers (hds_once.go)
 }
 
 // sameList reports whether a and b are the same slice, not equal ones.

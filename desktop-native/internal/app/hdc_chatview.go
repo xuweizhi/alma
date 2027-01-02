@@ -76,12 +76,14 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 	}
 	items := herdr.WithCommandEchoes(st.Items, st.Queued, ps.echoes)
 
-	var subagents []herdr.ChatItem
+	var own []herdr.ChatItem
 	for i := range items {
 		if hdcIsRunningSubagent(&items[i]) {
-			subagents = append(subagents, items[i])
+			own = append(own, items[i])
 		}
 	}
+	// With those its subagents started, which the chat doesn't hold.
+	subagents := herdr.SubagentRows(own, st.Subagents)
 	if len(subagents) == 0 {
 		ps.subShown = false
 	}
@@ -162,7 +164,7 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 		ps.anchor, ps.oldHold, ps.oldHoldFrame, ps.oldHoldPrev, ps.oldStandH = nil, 0, 0, "", 0
 		ps.winFirst, ps.winTop, ps.winLast = "", false, ""
 		ps.olderKeep, ps.olderKeepID, ps.olderShiftFrame = false, "", 0
-		ps.olderRetryAt = time.Time{}
+		ps.olderRetryAt, ps.olderFails = time.Time{}, 0
 	}
 	// Only the end of a long session is built (hdc_window.go); all is
 	// everything loaded, for find, cites and the turns' ends.
@@ -305,10 +307,11 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 			// retries work, and back off auto-load to avoid a tight retry loop.
 			ps.anchor = nil
 			if hasOlder {
-				ps.olderRetryAt = time.Now().Add(3 * time.Second)
+				ps.hdcOlderFailed()
 			}
 		}
 	}
+	olderNear := hdcOlderNear(c, ps, first, hasOlder)
 	ps.firstID = first
 	sig := m2HdcSigOf(items) // m2: pin in the frame the content grows (m2_hdc_pin.go)
 	sig.sending = len(st.Sending)
@@ -351,7 +354,7 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 			return
 		}
 		if manual {
-			ps.olderRetryAt = time.Time{}
+			ps.olderRetryAt, ps.olderFails = time.Time{}, 0
 		}
 		ps.anchor = &[2]float32{sc.MaxY, sc.Y}
 		ps.olderKeep = true
@@ -364,7 +367,7 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 			s.store.LoadOlder()
 		}
 	}
-	if !ps.following && sc.Y < 200 && sc.MaxY > 0 && hasOlder && !st.LoadingOlder && ps.anchor == nil {
+	if olderNear && !st.LoadingOlder && ps.anchor == nil && ps.oldHold == 0 {
 		if wait := time.Until(ps.olderRetryAt); wait < 0 {
 			startOlder(false)
 		} else {
@@ -439,6 +442,7 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 	if onLast && len(groups) > 0 {
 		trailingGroupID = groups[len(groups)-1][0].ID
 	}
+	headed := hdcHeadedGroups(groups)
 	turnHov := false // ux58TurnHover: the turn being built is under the pointer
 	renderGroupEl := func(g []herdr.ChatItem) (el ui.Element) {
 		id := g[0].ID
@@ -474,7 +478,10 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 			zone := ux58HoverZone(c)
 			hov := ux58TurnHover(g, zone.Hovered(), &turnHov)
 			zone.Children(func() {
-				col := ui.Column(c).FillWidth().Gap(13)
+				col := ui.Column(c).FillWidth().Gap(chatBlock)
+				if headed[id] {
+					col.Padding(chatHeadExtra, 0, 0, 0)
+				}
 				hdcCiteRow(c, p, ps, id, col) // hdc_cite.go: a cite's jump lands here
 				col.Children(func() {
 					if hdcIsStepsGroup(g) {
@@ -499,8 +506,8 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 						a.hdcChangedCard(c, p, ps, id, e.files)
 					}
 					if e, ok := ends[id]; ok || id == trailingGroupID {
-						hdcRevealGap(c, "foot", ok, 13, func() {
-							ui.Column(c).FillWidth().Gap(13).Children(func() { foot(e) })
+						hdcRevealGap(c, "foot", ok, chatBlock, func() {
+							ui.Column(c).FillWidth().Gap(chatBlock).Children(func() { foot(e) })
 						})
 					}
 					if anchored != nil {
@@ -554,10 +561,10 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 					ps.olderKeepID = all[len(all)-1].ID
 				}
 			}
-			ui.Scroll(c.Key("hdc-scroll")).TrackScroll(sc).Absolute().Left(0).Top(0).Right(0).Bottom(0).Children(func() {
+			ui.Scroll(c.Key("hdc-scroll")).TrackScroll(sc).Absolute().Left(0).Top(0).Right(0).Bottom(0).FontSmoothing(false).Children(func() {
 				inScroll = true
 				// p1: the page's leading (1.4, body's) for every item text without its own
-				rows := ui.Column(c.Key("hdc-rows")).Gap(18).Padding(19.5+a.hdcFindRoom(ps), rowsR, 19.5, rowsL).LineHeight(1.4)
+				rows := ui.Column(c.Key("hdc-rows")).Gap(chatBlock).Padding(19.5+a.hdcFindRoom(ps), rowsR, 19.5, rowsL).LineHeight(1.4)
 				rbW := rows.LayoutBounds().W
 				cullW := rbW - rowsL - rowsR
 				if holdContentW > 0 {
@@ -572,23 +579,9 @@ func (a *App) hdcChatView(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcP
 				rows.Children(func() {
 					ps.olderShown = hasOlder || hold > 0 || cut > 0
 					if ps.olderShown {
-						b := ui.ButtonBase(c.Key("hdc-older")).Height(22.75).AlignSelf(ui.Center).AlignItems(ui.Center).
-							Label(i18n.T("herdr.chat.loadEarlier", "Load earlier messages"))
-						b.Children(func() {
-							if st.LoadingOlder || hold > 0 || cut > 0 {
-								hdcSpin(c, 11.375, p.MutedForeground)
-							} else {
-								fg := p.MutedForeground
-								if b.Hovered() {
-									fg = p.Foreground
-								}
-								ui.Text(c, i18n.T("herdr.chat.loadEarlier", "Load earlier messages")).FontSize(12).TextColor(fg)
-							}
-						})
-						if b.Clicked() && ps.anchor == nil && !st.LoadingOlder {
+						if hdcOlderRow(c, p, "hdc-older", ps, st.LoadingOlder || hold > 0 || cut > 0) {
 							startOlder(true)
 						}
-
 					}
 					if phase.Kind == "loading" && len(items) == 0 && len(st.Sending) == 0 {
 						ui.Row(c.Key("hdc-loading")).Justify(ui.Center).Padding(52, 0, 0, 0).Children(func() {
@@ -742,7 +735,7 @@ func hdcRestartLine(c *ui.Context, p *theme.Palette, r *hdcRestart) {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	ui.Row(c.Key("hdc-restarted")).AlignItems(ui.Center).Gap(6.5).Padding(3.25, 0).Children(func() {
+	ui.Row(c.Key("hdc-restarted")).AlignItems(ui.Center).Gap(6.5).Children(func() {
 		ui.Box(c).Height(1).Grow(1).Background(p.Border)
 		ui.Icon(c, hdciRotateCw).Size(9.75, 9.75).TextColor(p.MutedForeground)
 		ui.Text(c, i18n.T("herdr.restart.line", "Restarted · {{time}}", "time", at.Format("15:04"))).FontSize(11.5).TextColor(p.MutedForeground)
@@ -917,8 +910,9 @@ func hdcSameStatusLine(a, b *herdr.StatusLine) bool {
 }
 
 // hdcEchoIfUnrecorded shows a command that keeps out of the transcript
-// (Claude Code's /status and /cost, agy's /skills…) unless it shows up there
-// in a moment, with what agy drew for it on its screen (hdc_agypanel.go).
+// (Claude Code's /status and /cost, agy's /skills, Codex's /mcp) unless it
+// shows up there in a moment, with what agy or Codex drew for it on its
+// screen (hdc_agypanel.go).
 func (a *App) hdcEchoIfUnrecorded(s *hdcState, ps *hdcPaneSt, message string) {
 	if ps.panelStop != nil {
 		ps.panelStop() // the panel after this is the next command's
@@ -954,14 +948,14 @@ func (a *App) hdcEchoIfUnrecorded(s *hdcState, ps *hdcPaneSt, message string) {
 			if p := ps.sel.Pane; now.Generation != st.Generation || p.ID+"\x00"+p.SessionID != session {
 				return
 			}
-			agy := pane.AgyLocalCommand(message) != ""
-			if agy && hdcAgyTookTurn(pane.AgentStatus, ps.sel.Pane.AgentStatus, st.Items, now.Items) {
+			shown := hdcShownReader(ps, pane, message)
+			if shown != nil && hdcAgyTookTurn(pane.AgentStatus, ps.sel.Pane.AgentStatus, st.Items, now.Items) {
 				return
 			}
 			ps.echoes = append(ps.echoes, echo)
 			// Unless another was sent meanwhile: the panel is that one's.
-			if agy && ps.echoSeq == seq {
-				a.hdcAgyPanelWatch(ps, echo.ID, session)
+			if shown != nil && ps.echoSeq == seq {
+				a.hdcAgyPanelWatch(ps, echo.ID, session, shown)
 			}
 		})
 	})

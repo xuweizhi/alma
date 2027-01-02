@@ -69,6 +69,10 @@ type Deps struct {
 	// LiveTurn: a turn of this server is streaming the thread's reply, and
 	// saves that reply itself. nil: none ever is.
 	LiveTurn func(threadID string) bool
+	// Say adds a message of the agent's to the end of the thread, for what it
+	// says between turns; false when the thread can't take it now. nil: such
+	// words are dropped.
+	Say func(threadID, text string) bool
 }
 
 // Host is the server's ACP host; one per server.
@@ -381,6 +385,7 @@ func (h *Host) session(threadID, providerID string, c nodebridge.TurnACPConfig, 
 		OnCompaction:         h.onCompaction,
 		OnContextUsage:       h.onContextUsage,
 		OnToolResult:         h.onToolResult,
+		OnAside:              h.d.Say,
 		RequestApproval:      h.requestApproval,
 		RequestUserQuestion:  h.requestQuestion,
 		RecordReportedWindow: h.recordWindow,
@@ -627,6 +632,9 @@ func (h *Host) onToolResult(r acpsession.ToolExecutionResult) {
 		}
 		h.deniedIDs[r.ThreadID][r.ToolCallID] = true
 		h.mu.Unlock()
+		// The running turn saves its own copy of the step, which would end
+		// as "no result was recorded" when the agent says nothing more of it.
+		h.side.Record(r.ToolCallID, acpsession.SideChannelResult{Output: deniedText(r.Output), IsError: true})
 	}
 	if r.Status == "completed" || r.Status == "failed" {
 		h.side.Record(r.ToolCallID, acpsession.SideChannelResult{Output: r.Output, IsError: r.IsError})
@@ -786,11 +794,7 @@ func applyToolResult(raw string, r acpsession.ToolExecutionResult) (updated *jsj
 		decision()
 	case "permission-denied":
 		part.Set("state", "permission-denied")
-		reason, isStr := r.Output.(string)
-		if !isStr {
-			reason = "Permission denied"
-		}
-		part.Set("errorText", "Permission denied ("+reason+")")
+		part.Set("errorText", deniedText(r.Output))
 		decision()
 	default:
 		return nil, "", true
@@ -799,6 +803,15 @@ func applyToolResult(raw string, r acpsession.ToolExecutionResult) (updated *jsj
 	st, _ := part.Get("state")
 	s, _ := st.(string)
 	return msg, s, true
+}
+
+// deniedText is what a refused step says.
+func deniedText(output any) string {
+	reason, isStr := output.(string)
+	if !isStr {
+		reason = "Permission denied"
+	}
+	return "Permission denied (" + reason + ")"
 }
 
 func truthy(o *jsjson.Object, k string) bool {

@@ -107,6 +107,7 @@ type SessionInput struct {
 	ID        string
 	Title     string
 	Workspace string
+	Folder    string // the session's own, where the collector knows it
 	Agent     string
 	Snippet   string
 	Labels    []string

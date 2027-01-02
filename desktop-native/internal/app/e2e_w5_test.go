@@ -83,7 +83,7 @@ func w5Shot(t *testing.T, e *artE2E, dark bool, name string) {
 
 // TestE2EW5Media: an image inside a link and one inside a line of text
 // render inline; a big image is annotatable (hover shows Annotate & Edit);
-// a relative path joins the workspace; a missing file names its path.
+// a relative path joins the workspace; a missing file is named.
 func TestE2EW5Media(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		e := artE2ESetup(t, dark)
@@ -94,10 +94,10 @@ func TestE2EW5Media(t *testing.T) {
 			"![chart](" + w5DataPNG(320, 200) + ")\n\n" +
 			"Relative:\n\n![rel](./pic.png)\n\n![gone](./missing.png)"
 		w5Set(e, w5User("u1", "Show me the images"), w5Asst("a1", nil, w5Text(md)))
-		e.idle(1500 * time.Millisecond)
-		if _, ok := findContaining(e.tt, "Failed to load:"); !ok {
-			t.Fatalf("no failure for the missing image: %v", e.tt.Texts())
-		}
+		e.settle(t, "a row for the missing image", func() bool {
+			_, ok := findContaining(e.tt, "Failed to load: missing.png")
+			return ok
+		})
 		if r, ok := findContaining(e.tt, "Status"); !ok {
 			t.Fatalf("no badge line: %v", e.tt.Texts())
 		} else if _, ok2 := findContaining(e.tt, "passing"); !ok2 || r.H > 40 {
@@ -171,10 +171,9 @@ func TestE2EW5Resources(t *testing.T) {
 		if !e.tt.HasText("Alma docs") {
 			t.Fatalf("no website card: %v", e.tt.Texts())
 		}
-		r, ok := e.tt.Find("notes.md")
-		if !ok {
-			t.Fatalf("no file card: %v", e.tt.Texts())
-		}
+		// A relative path shows once the chat's workspace is in.
+		e.wait(t, "the row of notes.md", func() bool { return e.tt.HasText("notes.md") })
+		r, _ := e.tt.Find("notes.md")
 		w5Shot(t, e, dark, "resources")
 		e.tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 		e.idle(300 * time.Millisecond)
@@ -184,8 +183,8 @@ func TestE2EW5Resources(t *testing.T) {
 	}
 }
 
-// TestE2EW5ResourceLone: one end card (a memory file with the Global
-// badge) keeps a column's width instead of spanning the chat.
+// TestE2EW5ResourceLone: one end card (a memory file, which says it is a
+// global one) and isn't on this computer is a line, and works all along it.
 func TestE2EW5ResourceLone(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		e := artE2ESetup(t, dark)
@@ -195,16 +194,20 @@ func TestE2EW5ResourceLone(t *testing.T) {
 		}}
 		w5Set(e, w5User("u1", "Remember where the password lives"), w5Asst("a1", meta, w5Text("Noted in today's journal.")))
 		e.idle(1200 * time.Millisecond)
+		// The file isn't there: no page of it to show.
+		e.wait(t, "the file's line", func() bool { return e.tt.HasText("2026-11-27.md") })
 		title, ok := e.tt.Find("2026-11-27.md")
 		if !ok {
 			t.Fatalf("no file card: %v", e.tt.Texts())
 		}
-		if !e.tt.HasText("Global") {
-			t.Fatalf("no Global badge: %v", e.tt.Texts())
+		if _, ok := findContaining(e.tt, "Global"); !ok {
+			t.Fatalf("does not say it is global: %v", e.tt.Texts())
 		}
 		w5Shot(t, e, dark, "resource-lone")
-		// The card is a column wide, not the reply's width: its menu
-		// opens on it and not a column and a half past its left edge.
+		row, ok := e.tt.Find("Open 2026-11-27.md")
+		if !ok || row.W < 200 {
+			t.Fatalf("the row is %+v", row)
+		}
 		hasCopy := func(x float32) bool {
 			e.tt.CloseMenu()
 			e.tt.RightClickAt(x, title.Y+title.H/2)
@@ -219,8 +222,8 @@ func TestE2EW5ResourceLone(t *testing.T) {
 		if !hasCopy(title.X + 4) {
 			t.Fatalf("no card menu on the card: %v", e.tt.Menu())
 		}
-		if hasCopy(title.X + w5ResColMin*1.5) {
-			t.Fatalf("the card spans past a column: menu %v", e.tt.Menu())
+		if !hasCopy(row.X + row.W*.6) {
+			t.Fatalf("no menu along the row: %v", e.tt.Menu())
 		}
 		e.tt.CloseMenu()
 	}

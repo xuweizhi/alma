@@ -213,7 +213,7 @@ extension AppModel {
             if let m = openThreadModel(last.id) { return m }
             if !last.id.hasPrefix(Self.sideDraftPrefix) { return sideChat(last.id, last.side) }
         }
-        let side = SideChat(record: SideRecord(parent: parent), agent: agent)
+        let side = SideChat(record: SideRecord(parent: parent, run: settings.sideChatCanRun && agent?.away != true), agent: agent)
         return lazyDraftModel(Self.sideDraftPrefix + UUID().uuidString, title: String(localized: "Side Chat")) {
             $0.beginSide(side, beside: beside, asks: asks)
         }
@@ -528,7 +528,7 @@ private struct SideChatPage: View {
                     railGrip: railGrip,
                     touchRipples: touchRipples,
                     stillWater: stillWater,
-                    onLoadEarlier: { Task { _ = await model.loadEarlier() } },
+                    onLoadEarlier: { await model.loadEarlier() > 0 },
                     onFollowChanged: { now in
                         if follow != now { withAnimation(Motion.snappy) { follow = now } }
                     },
@@ -717,6 +717,11 @@ private struct SideChatPage: View {
     /// carries it.
     private func bringBack() async {
         while model.sideEarlier > 0 {
+            // One on its way already, asked for by the list.
+            if model.loadingEarlier {
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
+            }
             guard await model.loadEarlier() > 0 else { break }
         }
         guard model.sideEarlier == 0 else {
@@ -808,7 +813,7 @@ private struct SideChatHint: View {
                     Button("Try Again") { app.resume(); model.load() }.buttonStyle(.bordered)
                 }
             } else {
-                LoadingHint(status: app.status)
+                LoadingHint(status: app.status, trouble: app.trouble)
             }
         } else if model.sideMessages.isEmpty, model.lastError == nil {
             VStack(spacing: 8) {

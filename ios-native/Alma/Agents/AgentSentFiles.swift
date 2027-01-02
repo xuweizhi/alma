@@ -9,12 +9,12 @@
 import SwiftUI
 
 enum HerdrSent {
-    /// One file an `alma send` gave the user; a widget's is a page to
-    /// draw, titled by the words after its path.
+    /// One file an `alma send` gave the user, and what the agent said it is
+    /// (its caption); a widget's is a page to draw, titled by its caption.
     struct Sent: Hashable {
         var path: String
         var widget = false
-        var title = ""
+        var caption = ""
     }
 
     /// The files a call sent, in order.
@@ -27,6 +27,8 @@ enum HerdrSent {
     /// whatever the command line looks like (`"$A" send file …`, `"$F"`, a
     /// script), and even when a later step failed. Without that, as with an
     /// older CLI, the command line of a finished, successful shell call does.
+    /// The caption is on the line after it; a CLI from before captions printed
+    /// none, and there it is the words the command line has after the path.
     static func sends(_ tool: HerdrToolCall) -> [Sent] {
         guard tool.done else { return [] }
         let command = tool.name == "Bash" ? tool.string("command") : nil
@@ -34,16 +36,35 @@ enum HerdrSent {
         if said.isEmpty {
             return tool.isError ? [] : command.map { sends(command: $0) } ?? []
         }
-        guard said.contains(where: \.widget) else { return said }
         // A widget's page runs, and can write to the agent. Words in a file
         // the agent only read must not draw one: it stays a card.
-        let named = command.map { sends(command: $0) } ?? []
         let asked = command?.contains("send widget") ?? false
-        for i in said.indices where said[i].widget {
-            said[i].widget = asked
-            if let n = named.first(where: { $0.widget && $0.path == said[i].path }) { said[i].title = n.title }
+        var named = command.map { sends(command: $0) } ?? []
+        for i in said.indices {
+            // One send, one line.
+            if let n = named.firstIndex(where: { $0.path == said[i].path && $0.widget == said[i].widget }) {
+                if said[i].caption.isEmpty { said[i].caption = named[n].caption }
+                named.remove(at: n)
+            }
+            if said[i].widget { said[i].widget = asked }
         }
         return said
+    }
+
+    /// What several calls sent, each file once, where it first came: a
+    /// caption said later is the one that counts.
+    static func once(_ sent: [Sent]) -> [Sent] {
+        var out: [Sent] = []
+        var at: [String: Int] = [:]
+        for s in sent {
+            if let i = at[s.path] {
+                if !s.caption.isEmpty { out[i].caption = s.caption }
+            } else {
+                at[s.path] = out.count
+                out.append(s)
+            }
+        }
+        return out
     }
 
     /// What the lines `alma send` prints in a herdr pane (bin/alma) say was
@@ -53,13 +74,25 @@ enum HerdrSent {
         let kinds = [(" to the user: it shows in their Alma chat as a file they can open.", false),
                      (" to the user: their Alma chat draws it as a live widget.", true)]
         var out: [Sent] = []
+        // The line before was a send's: this one may say what it is.
+        var after = false
         // CRLF is one Character, and a newline.
-        for line in output.split(whereSeparator: \.isNewline) where line.hasPrefix("✅ Sent ") {
+        for line in output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let captioned = after
+            after = false
+            if captioned, line.hasPrefix("Caption: ") {
+                out[out.count - 1].caption = line.dropFirst("Caption: ".count).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            guard line.hasPrefix("✅ Sent ") else { continue }
             var said = line.dropFirst("✅ Sent ".count)
             while let c = said.last, c.isWhitespace { said.removeLast() }
             for (end, widget) in kinds where said.hasSuffix(end) {
                 let path = String(said.dropLast(end.count))
-                if isAbsolute(path) { out.append(Sent(path: path, widget: widget)) }
+                if isAbsolute(path) {
+                    out.append(Sent(path: path, widget: widget))
+                    after = true
+                }
             }
         }
         return out
@@ -99,26 +132,40 @@ enum HerdrSent {
             case "file", "document", "doc", "photo", "image", "audio", "music", "video", "widget": break
             default: continue
             }
-            let widget = words[i + 2] == "widget"
+            // As bin/alma reads them: the path, then the caption's words,
+            // with flags anywhere among them.
+            var said: [String] = []
+            var flag = ""
             var j = i + 3
-            while j < words.count {
-                let a = words[j]
-                if ops.contains(a) { break }
-                if a == "--chat" || a == "--thread" || a == "--text" {
-                    j += 2
+            while j < words.count, !ops.contains(words[j]) {
+                defer { j += 1 }
+                guard valued.contains(words[j]) else {
+                    said.append(words[j])
                     continue
                 }
-                if isAbsolute(a) {
-                    var sent = Sent(path: a, widget: widget)
-                    if widget {
-                        sent.title = words[(j + 1)...].prefix { !ops.contains($0) }.joined(separator: " ")
-                    }
-                    out.append(sent)
+                if j + 1 < words.count, !ops.contains(words[j + 1]) {
+                    if words[j] == "--caption" { flag = words[j + 1] }
+                    j += 1
                 }
-                break
             }
+            guard let path = said.first, isAbsolute(path) else { continue }
+            let caption = (flag.isEmpty ? said.dropFirst().joined(separator: " ") : flag)
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            // "$NOTE" is what the shell was told, not what was said.
+            out.append(Sent(path: path, widget: words[i + 2] == "widget", caption: shellFills(caption) ? "" : caption))
         }
         return out
+    }
+
+    /// `alma send`'s flags that take a value.
+    private static let valued: Set<String> = [
+        "--caption", "--chat", "--thread", "--text", "--asset", "--desc", "--description", "--id", "--card-id",
+    ]
+
+    /// Whether the shell still had to fill something in: `$NOTE`, `${…}`,
+    /// `$(…)`, a backtick. `$5` is a price.
+    private static func shellFills(_ text: String) -> Bool {
+        text.range(of: #"\$[A-Za-z_{(]|`"#, options: .regularExpression) != nil
     }
 
     /// Absolute on the computer that ran it: `/…`, `~/…`, or `C:\…`.
@@ -271,40 +318,83 @@ extension HerdrChatItem {
     }
 }
 
-/// Under a group of steps, the files its calls sent: pictures as
-/// pictures, videos as video cards, widgets drawn, other files as cards.
+/// What the sender said a picture or a video is, right under it.
+struct SentCaption: View {
+    let text: String
+
+    init(_ text: String?) { self.text = text ?? "" }
+
+    var body: some View {
+        if !text.isEmpty {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(Theme.Text.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 300, alignment: .leading)
+                .padding(.horizontal, 2)
+                // Its picture's, not the next one's.
+                .padding(.bottom, 6)
+        }
+    }
+}
+
+/// Under a group of steps, the files its calls sent, each as what it is:
+/// pictures, videos, widgets drawn, and other files as their own first page
+/// (ReplySheets.swift), with what the agent said they are.
 struct AgentSentFiles: View {
     let tools: [HerdrToolCall]
     @Environment(\.herdrPaneID) private var paneID
+    /// Set for an agent on a machine its computer only reaches.
+    @Environment(\.herdrMachine) private var machine
+
+    private struct Item: Identifiable {
+        let sent: HerdrSent.Sent
+        var id: String { sent.path }
+        var name: String { HerdrSent.name(sent.path) }
+        /// Shown whole, not as a file.
+        var drawn: Bool { sent.widget || FileKind.isImage(name) || ChatFilePart.isVideoName(name) }
+    }
 
     var body: some View {
-        var seen = Set<String>()
-        let files = tools.flatMap(\.sent).filter { seen.insert($0.path).inserted }
+        let files = HerdrSent.once(tools.flatMap(\.sent)).map(Item.init)
         if let paneID, !files.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(files, id: \.path) { sent in
-                    let path = sent.path
-                    let name = HerdrSent.name(path)
-                    let route = HerdrSent.url(pane: paneID, path: path)
-                    if sent.widget {
-                        AgentSentWidget(paneID: paneID, path: path, title: sent.title)
-                    } else if FileKind.isImage(name) {
-                        RemoteImage(url: route)
-                    } else if ChatFilePart.isVideoName(name) {
-                        ChatVideoCard(url: route, name: name)
-                    } else {
-                        SentFileCard(name: name, route: route)
+                ForEach(ReplyRow.runs(files) { !$0.drawn }) { run in
+                    if run.rows {
+                        ReplyFiles(files: run.items.map { f in
+                            ReplyFile(name: f.name, route: HerdrSent.url(pane: paneID, path: f.sent.path),
+                                      path: machine == nil ? f.sent.path : nil, caption: f.sent.caption)
+                        })
+                    } else if let f = run.items.first {
+                        drawn(f, pane: paneID)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+
+    @ViewBuilder
+    private func drawn(_ f: Item, pane: String) -> some View {
+        let route = HerdrSent.url(pane: pane, path: f.sent.path)
+        if f.sent.widget {
+            AgentSentWidget(paneID: pane, path: f.sent.path, title: f.sent.caption)
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                if FileKind.isImage(f.name) {
+                    RemoteImage(url: route)
+                } else {
+                    ChatVideoCard(url: route, name: f.name, place: machine == nil ? f.sent.path : nil)
+                }
+                SentCaption(f.sent.caption)
+            }
+        }
+    }
 }
 
 /// A page the agent sent with `alma send widget`, brought over from the Mac
 /// and drawn as Alma's chat draws a widgetRenderer call. Its sendPrompt goes
-/// to the pane's agent. A page that can't be had or drawn stays a file card.
+/// to the pane's agent. A page that can't be had or drawn stays a file.
 struct AgentSentWidget: View {
     let paneID: String
     let path: String
@@ -312,6 +402,7 @@ struct AgentSentWidget: View {
     @Environment(AppModel.self) private var app: AppModel?
     /// The pane's computer: a second paired one serves its own files.
     @Environment(\.herdrComputer) private var computer
+    @Environment(\.herdrMachine) private var machine
     @Environment(\.herdrSendPrompt) private var sendPrompt
     @State private var html: String?
     @State private var asFile = false
@@ -324,7 +415,7 @@ struct AgentSentWidget: View {
     var body: some View {
         Group {
             if asFile {
-                SentFileCard(name: HerdrSent.name(path), route: route)
+                ReplyFiles(files: [ReplyFile(name: HerdrSent.name(path), route: route, path: machine == nil ? path : nil, caption: title)])
             } else if let html {
                 WidgetView(
                     html: html,
@@ -364,7 +455,22 @@ struct AgentSentWidget: View {
     }
 }
 
-/// A sent file's card: a tap brings it over from `route` (a backend path, or
+/// A line of a reply fills under the finger, a sheet gives way to it, and
+/// what stands by itself shrinks.
+private struct SentFilePress: ViewModifier {
+    let look: SentFileCard.Look
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch look {
+        case .reply: content.buttonStyle(ReplyRowStyle())
+        case .sheet: content.buttonStyle(SheetStyle())
+        default: content.buttonStyle(.pressable)
+        }
+    }
+}
+
+/// A sent file: a tap brings it over from `route` (a backend path, or
 /// a chat file part's url) and opens it in the file preview, or the share
 /// sheet for what the phone can't show itself. A tap meanwhile holds it, and
 /// the next goes on from there; the file comes whether or not the card is
@@ -373,10 +479,35 @@ struct SentFileCard: View {
     let name: String
     let route: String
     var detail: String? = nil
-    /// A one-line capsule (the Today page's rows) instead of the card.
-    var compact = false
-    /// A list row (a form's section) instead of the card: no surface of its own.
-    var row = false
+    /// What the sender said the file is, in full under its name.
+    var caption: String? = nil
+    var look = Look.reply
+    /// What it was called, when that isn't its name.
+    var title: String? = nil
+    /// Where it is on the paired computer, which draws its first page.
+    var place: String? = nil
+    /// How large it is, when that is known.
+    var bytes: Int64 = 0
+
+    enum Look {
+        /// A line in a reply.
+        case reply
+        /// Its first page, its name under it.
+        case sheet
+        /// On the user's side of the chat, as wide as its name.
+        case chip
+        /// In a bot chat's bubble, which is its surface, in the colour of
+        /// the bubble's words.
+        case bubble(Color)
+        /// A one-line capsule (the Today page's rows).
+        case compact
+        /// A list row (a form's section).
+        case list
+
+        var isRow: Bool { if case .reply = self { true } else { false } }
+        var isSheet: Bool { if case .sheet = self { true } else { false } }
+    }
+
     @Environment(AppModel.self) private var app: AppModel?
     /// The pane's computer: a second paired one serves its own files.
     @Environment(\.herdrComputer) private var computer
@@ -386,6 +517,7 @@ struct SentFileCard: View {
     @State private var shared: ExportedFiles?
     @State private var failure: String?
     @State private var onScreen = false
+    @Namespace private var zoom
 
     /// The computer's own path of the file: a chat's file part has the Mac's
     /// URL (localhost) or a file on it.
@@ -396,7 +528,8 @@ struct SentFileCard: View {
         let loading = reading || item?.phase == .running
         let detail = item?.note ?? detail
         Button(action: open) {
-            if compact {
+            switch look {
+            case .compact:
                 HStack(spacing: 5) {
                     Image(systemName: FileKind.of(name: name, isDirectory: false).symbol)
                         .font(.system(size: 12, weight: .medium))
@@ -412,7 +545,7 @@ struct SentFileCard: View {
                 .frame(maxWidth: 150)
                 .frame(height: 28)
                 .background(Theme.Personal.well, in: Capsule())
-            } else if row {
+            case .list:
                 HStack(spacing: 12) {
                     Image(systemName: FileKind.of(name: name, isDirectory: false).symbol)
                         .font(.title3)
@@ -432,14 +565,27 @@ struct SentFileCard: View {
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
-            } else {
-                FileChip(name: name, mediaType: "", loading: loading, detail: detail)
+            case .chip:
+                FileChip(name: name, mediaType: "", loading: loading, note: item?.note)
+            case .bubble(let ink):
+                FileWords(name: name, mediaType: "", loading: loading, note: item?.note, ink: ink, muted: ink.opacity(0.6))
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+            case .sheet:
+                SheetLabel(file: ReplyFile(name: name, route: route, path: place, title: title, caption: caption ?? ""),
+                           loading: loading, note: item?.note, zoom: zoom)
+            case .reply:
+                ReplyRowLabel(title: title ?? name, place: bytes > 0 && item?.note == nil ? SheetLabel.size(bytes) : "", caption: caption ?? "", end: .go, isFile: true) {
+                    SentFileMark(name: name, loading: loading)
+                } standing: {
+                    if let note = item?.note { ReplyWord(note) }
+                }
             }
         }
-        .buttonStyle(.pressable)
+        .modifier(SentFilePress(look: look))
         .disabled(reading)
-        .accessibilityLabel(Text(name))
-        .accessibilityValue(Text(item?.note ?? ""))
+        .accessibilityLabel(Text(title ?? name))
+        .accessibilityValue(Text(item?.note ?? caption ?? ""))
         .accessibilityHint(Text("Open file"))
         .sheet(item: $preview) { source in
             NavigationStack {
@@ -451,7 +597,9 @@ struct SentFileCard: View {
                     }
             }
             .tint(Theme.accent)
+            .opensPictures()
             .presentationDragIndicator(.visible)
+            .modifier(ZoomedSheet(id: look.isSheet ? route : nil, zoom: zoom))
         }
         .sheet(item: $shared) { ActivitySheet(urls: $0.urls) }
         .onAppear { onScreen = true }
@@ -510,6 +658,23 @@ struct SentFileCard: View {
         } else {
             do { shared = ExportedFiles(urls: [try source.copy()]) } catch { failure = error.localizedDescription }
         }
+    }
+}
+
+extension SentFileCard {
+    init(file: ReplyFile, look: Look = .reply, bytes: Int64 = 0) {
+        self.init(name: file.name, route: file.route, caption: file.caption, look: look, title: file.title, place: file.path, bytes: bytes)
+    }
+}
+
+/// The preview grows out of the sheet that was tapped and goes back into it.
+private struct ZoomedSheet: ViewModifier {
+    let id: String?
+    let zoom: Namespace.ID
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let id { content.zoomedIn(from: id, in: zoom) } else { content }
     }
 }
 

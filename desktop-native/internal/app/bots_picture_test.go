@@ -103,7 +103,7 @@ func TestBotPicture(t *testing.T) {
 	st.selectedBotID = "writer"
 	sh.until(t, "the editor", func() bool { return st.loadedBotID == "writer" && !st.soulLoading && !sh.a.bots.loading })
 	sh.click(t, "Change")
-	sh.frames(2)
+	sh.frames(60) // the picker is open
 	sh.click(t, "Picture")
 	sh.until(t, "the picture", func() bool { return st.editAvatar == full })
 	mu.Lock()
@@ -133,8 +133,7 @@ func TestBotPicture(t *testing.T) {
 	}
 	sh.frames(20)
 	write("bot-picture-editor", sh.tt)
-	sh.click(t, "Save profile")
-	sh.until(t, "the save", func() bool { return !st.busy && st.msg != "" })
+	sh.until(t, "the save", func() bool { return !st.saves.sending && !st.savedAt.IsZero() })
 	if s.puts[0]["avatar"] != full {
 		t.Errorf("saved avatar %v", s.puts[0]["avatar"])
 	}

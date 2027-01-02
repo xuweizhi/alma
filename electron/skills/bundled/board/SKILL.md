@@ -105,7 +105,9 @@ Only move a card to `done` when it is done the way the user counts it (for code 
 Boards support unattended verify-and-iterate runs (pass/fail rework or metric-driven keep-or-revert, single or multi-track in parallel Git worktrees, with a shared attempt ledger and quiet morning summary):
 
 ```bash
-alma board detect-verify ~/code/app                              # auto-detect verify commands (go test, pnpm test, pytest, program.md…)
+alma board detect-verify ~/code/app                              # static repo scan (package.json scripts, monorepo modules, Makefile…)
+alma board detect-verify ~/code/app --ai --title "Lower P99"     # LLM-designed verify command + host dry-run self-check (auto-repaired if broken)
+alma board run <card> --autopilot                                # zero-config Autopilot: AI auto-selects & dry-runs verify if none is configured
 alma board set "<board>" --verify "go test ./..." --autopilot on # attach a board-wide verify contract + autopilot policy
 alma board add "<board>" "Speed up parser" --verify "go test -run=^$ -bench=. ./..." --metric ns/op --parser go-bench --direction lower --target 1200 --keep-or-revert --tracks 3 --agents claude,codex,pi --run
 alma board runs "<board>"                                        # board morning digest & run summaries
@@ -120,7 +122,7 @@ alma board overview                                              # cross-project
 
 - When verifying a continuous metric (latency, bundle size, `val_bpb`, error count), Alma keeps every improvement (with Simplicity Bias against bloated noise gains) and cleanly resets regressions to the last kept commit while archiving the undone diff under `refs/alma/attempts/<cardId>/<seq>` so the user can still inspect it later.
 - Never modify `frozenPaths` declared by the verification contract; Alma rejects out-of-scope edits before running verification.
-- Boards accept all Herdr coding agents (`claude`, `codex`, `pi`, `omp`, `amp`, `opencode`, `devin`, `hermes`, `agy`, `grok`, `codebuddy`), `alma`, and `acp:<name>`, plus `--worktree-base <ref>` and per-card `--worktree new|reuse|none`.
+- Boards accept all Herdr coding agents (`claude`, `codex`, `pi`, `omp`, `amp`, `opencode`, `devin`, `hermes`, `agy`, `grok`, `codebuddy`, `dim`), plus `--worktree-base <ref>` and per-card `--worktree new|reuse|none`.
 
 ## Telling the user
 

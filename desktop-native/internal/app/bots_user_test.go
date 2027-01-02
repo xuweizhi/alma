@@ -47,7 +47,7 @@ func TestBotOwnUserFile(t *testing.T) {
 	}
 	pick := func(id string) {
 		t.Helper()
-		st.selectedBotID, st.loadedBotID, st.user = id, "", nil
+		st.selectedBotID, st.loadedBotID, st.user, st.tab = id, "", nil, "memory"
 		sh.until(t, "the editor", func() bool { return st.loadedBotID == id && !st.soulLoading && !sh.a.bots.loading })
 		sh.frames(20)
 	}
@@ -66,7 +66,7 @@ func TestBotOwnUserFile(t *testing.T) {
 	st.user.draft = "Sam, my partner"
 	sh.frames(1)
 	sh.a.botsSaveUser(st, st.user)
-	sh.until(t, "the save", func() bool { return !st.busy })
+	sh.until(t, "the save", func() bool { return !st.user.save.sending })
 	mu.Lock()
 	if len(puts) != 1 || puts[0] != "Sam, my partner" {
 		t.Fatalf("saved %q", puts)

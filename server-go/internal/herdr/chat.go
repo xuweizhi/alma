@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/yetone/alma/server-go/internal/herdrtranscript"
 	"github.com/yetone/alma/server-go/internal/httpx"
@@ -68,7 +69,7 @@ func (s *Service) transcript(w http.ResponseWriter, r *http.Request, withDetail 
 // what the phone draws from it, GET /api/herdr/sent serves from too.
 func chatFormat(format string) bool {
 	switch format {
-	case herdrtranscript.Claude, herdrtranscript.Pi, herdrtranscript.Codex, herdrtranscript.Agy, herdrtranscript.OpenCode, herdrtranscript.Grok, herdrtranscript.CodeBuddy:
+	case herdrtranscript.Claude, herdrtranscript.Pi, herdrtranscript.Codex, herdrtranscript.Agy, herdrtranscript.OpenCode, herdrtranscript.Grok, herdrtranscript.CodeBuddy, herdrtranscript.Dim:
 		return true
 	}
 	return false
@@ -123,6 +124,14 @@ func home() string {
 	return h
 }
 
+// nestedSubagents reads the subagents that subagents started, for the chats
+// and for the panes' states alike: both ask about the same sessions.
+var nestedSubagents = herdrtranscript.NewNestedReader()
+
+// nestedPageWait is how long a chat's page waits for the look at its nested
+// subagents; the stream brings them when it takes longer.
+const nestedPageWait = 60 * time.Millisecond
+
 // chatPage is GET /api/herdr/chat.
 func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	if s.Transcript == nil {
@@ -138,6 +147,9 @@ func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 	h := home()
 	if h == "" {
 		return readFailed(w, r, errors.New("no home folder"))
+	}
+	if s.Runtime != nil && s.Runtime.farPane(q["pane"]) && s.Runtime.Transcripts != nil {
+		h = s.Runtime.Transcripts.HomeFor(q["pane"])
 	}
 	// Errors (read_failed in Node, with Node's message) are Node's to send,
 	// or, with Node's herdr routes off, this route's (readFailed).
@@ -175,8 +187,8 @@ func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 		asked = s.Runtime.agyQueue.askedOf(q["pane"])
 	}
 	markEditable(queued, asked)
-	if t.Format == herdrtranscript.Agy && s.Runtime != nil {
-		if waiting, ok := s.Runtime.agyQueued(q["pane"], agyQueueLook); ok {
+	if s.Runtime != nil && (t.Format == herdrtranscript.Agy || (t.Format == herdrtranscript.Codex && s.Runtime.rewindStatus(q["pane"]) != "idle")) {
+		if waiting, ok := s.Runtime.screenQueued(q["pane"], t.Format, agyQueueLook); ok {
 			queued = waiting
 		}
 	}
@@ -203,7 +215,7 @@ func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 	if sessionID, err = branchSession(t, sessionID); err != nil {
 		return readFailed(w, r, err)
 	}
-	httpx.JSON(w, r, http.StatusOK, obj(
+	answer := obj(
 		"session_id", sessionID,
 		"page", page.JS(),
 		"queued", herdrtranscript.QueueJS(queued),
@@ -211,7 +223,15 @@ func (s *Service) chatPage(w http.ResponseWriter, r *http.Request, _ []byte, _ b
 		"settings", settings.JS(models),
 		"home", h,
 		"file", t.Path,
-	))
+	)
+	// The subagents its subagents started, which the transcript doesn't
+	// have. The stream says so as they come and go.
+	if t.Format == herdrtranscript.Claude {
+		if rows, _ := nestedSubagents.Rows(t.Path, s.clock(), nestedPageWait); len(rows) > 0 {
+			answer.Set("subagents", herdrtranscript.NestedJS(rows))
+		}
+	}
+	httpx.JSON(w, r, http.StatusOK, answer)
 	return nil
 }
 

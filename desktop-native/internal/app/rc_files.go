@@ -70,6 +70,23 @@ type rcSide struct {
 	cl     *api.Client
 	host   string // its host id, for the local copy's place
 	name   string // its name, for errors
+
+	// machine is its name in Herdr Core's mesh, and via the client for the
+	// computer whose mesh it is, which reads a file on it whether or not it
+	// has an Alma of its own ("" and nil otherwise).
+	machine string
+	via     *api.Client
+}
+
+// fileURL is where the file p on it is read, and the client to ask.
+func (sd rcSide) fileURL(p string) (*api.Client, string) {
+	if sd.machine != "" && sd.via != nil {
+		return sd.via, hdMachFileURL(sd.via, sd.machine, p)
+	}
+	if sd.cl == nil {
+		return nil, ""
+	}
+	return sd.cl, rcAbsURL(sd.cl, p)
 }
 
 // rcSide is the chat's computer: a remote chat's, else this one.
@@ -77,7 +94,7 @@ func (a *App) rcSide() rcSide {
 	if !a.rcRemote() {
 		return rcSide{}
 	}
-	return rcSide{remote: true, cl: a.client, host: a.rcHostID(), name: a.rcHostName()}
+	return rcSide{remote: true, cl: a.client, host: a.rcComputer(), name: a.rcHostName()}
 }
 
 // rcReadFile reads the file p names on the chat's computer.
@@ -89,11 +106,11 @@ func (a *App) sideReadFile(ctx context.Context, sd rcSide, p string) ([]byte, er
 	if !sd.remote {
 		return os.ReadFile(p)
 	}
-	c := sd.cl
+	c, u := sd.fileURL(p)
 	if c == nil {
 		return nil, os.ErrNotExist
 	}
-	return c.ArtFetchBytes(ctx, rcAbsURL(c, p), rcFileMax)
+	return c.ArtFetchBytes(ctx, u, rcFileMax)
 }
 
 // rcBase is the last element of a path of either kind of computer.
@@ -110,17 +127,25 @@ func rcBase(p string) string {
 // place, so opening it twice does not pile up copies.
 func (a *App) rcLocalCopy(p string) (string, error) { return a.sideLocalCopy(a.rcSide(), p) }
 
-func (a *App) sideLocalCopy(sd rcSide, p string) (string, error) {
-	sum := sha256.Sum256([]byte(sd.host + "\x00" + p))
+// rcCopyPath is where this computer keeps its copy, called name, of what
+// key tells from every other file copied here.
+func rcCopyPath(key, name string) (string, error) {
+	sum := sha256.Sum256([]byte(key))
 	dir := filepath.Join(os.TempDir(), "alma-remote", hex.EncodeToString(sum[:8]))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	name := rcBase(p)
 	if name == "" || name == "." || name == ".." {
 		name = "file"
 	}
-	out := filepath.Join(dir, name)
+	return filepath.Join(dir, name), nil
+}
+
+func (a *App) sideLocalCopy(sd rcSide, p string) (string, error) {
+	out, err := rcCopyPath(sd.host+"\x00"+p, rcBase(p))
+	if err != nil {
+		return "", err
+	}
 	if !sd.remote {
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -128,10 +153,22 @@ func (a *App) sideLocalCopy(sd rcSide, p string) (string, error) {
 		}
 		return out, os.WriteFile(out, b, 0o600)
 	}
-	if sd.cl == nil {
+	c, u := sd.fileURL(p)
+	if c == nil {
 		return "", os.ErrNotExist
 	}
-	return out, sd.cl.DownloadFile(a.ctx, rcAbsURL(sd.cl, p), out)
+	return out, c.DownloadFile(a.ctx, u, out)
+}
+
+// rcShell is the system's side of opening a file, which tests stand in for.
+var rcShell = struct {
+	ready  func() bool
+	open   func(p string) error
+	reveal func(p string)
+}{
+	ready:  func() bool { return mygo.App.IsReady() },
+	open:   func(p string) error { return mygo.Shell.OpenPath(p) },
+	reveal: func(p string) { mygo.Shell.ShowItemInFolder(p) },
 }
 
 // rcOpenPath opens the file p in the system's app for it: a remote chat's
@@ -144,7 +181,7 @@ func (a *App) sideOpenPath(sd rcSide, p string) error {
 		return nil
 	}
 	if !sd.remote {
-		return mygo.Shell.OpenPath(p)
+		return rcShell.open(p)
 	}
 	go func() {
 		local, err := a.sideLocalCopy(sd, p)
@@ -152,7 +189,7 @@ func (a *App) sideOpenPath(sd rcSide, p string) error {
 			a.update(func() { a.sideFileError(sd, p, err) })
 			return
 		}
-		a.update(func() { _ = mygo.Shell.OpenPath(local) })
+		a.update(func() { _ = rcShell.open(local) })
 	}()
 	return nil
 }
@@ -167,7 +204,7 @@ func (a *App) sideReveal(sd rcSide, p string) {
 		return
 	}
 	if !sd.remote {
-		mygo.Shell.ShowItemInFolder(p)
+		rcShell.reveal(p)
 		return
 	}
 	go func() {
@@ -176,7 +213,7 @@ func (a *App) sideReveal(sd rcSide, p string) {
 			a.update(func() { a.sideFileError(sd, p, err) })
 			return
 		}
-		a.update(func() { mygo.Shell.ShowItemInFolder(local) })
+		a.update(func() { rcShell.reveal(local) })
 	}()
 }
 
@@ -198,7 +235,9 @@ func (a *App) rcAttachFile(key, path, name, mediaType string, size int64) {
 		return
 	}
 	if size > rcUploadMax {
-		a.update(func() { a.showError(fmt.Sprintf("File %q exceeds 8GB limit", name)) })
+		a.update(func() {
+			a.showError(i18n.T("chat.attachTooLarge", "{{name}} is over the {{size}} limit.", "name", name, "size", "8 GB"))
+		})
 		return
 	}
 	at := &cmpAtt{name: name, mediaType: mediaType, size: size, uploading: true}
@@ -212,12 +251,12 @@ func (a *App) rcAttachFile(key, path, name, mediaType string, size int64) {
 				if errors.Is(err, api.ErrCmpNoChunks) {
 					host := a.rcHostName()
 					if host == "" {
-						host = "the other computer"
+						host = i18n.T("chat.theOtherComputer", "the other computer")
 					}
-					a.showError(fmt.Sprintf("File %q exceeds 50MB limit. Update Alma on %s to send bigger files.", name, host))
+					a.showError(i18n.T("chat.attachUpdateOther", "{{name}} is over 50 MB. Update Alma on {{host}} to send larger files.", "name", name, "host", host))
 					return
 				}
-				a.showError(fmt.Sprintf("Failed to attach %q. Please try again.", name))
+				a.cmpAttachFailed(name)
 				return
 			}
 			at.filePath, at.uploading = up.FilePath, false

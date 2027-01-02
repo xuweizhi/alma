@@ -151,7 +151,7 @@ func TestE2EX1DiffWrap(t *testing.T) {
 	p := paletteLight
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Background(p.Background).Padding(16).Children(func() {
-			a.w6Diff(c, p, "x1-diffwrap", "", nw, "notes.md", 1)
+			a.w6DiffChanges(c, p, "x1-diffwrap", []hdcChange{{new: nw, at: diffAt{whole: true}}}, w6DiffOpts{path: "notes.md"})
 		})
 	}, 700, 520)
 	tt.SetScale(2)

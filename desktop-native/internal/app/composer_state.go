@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,7 +18,6 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/lazyre"
-	"github.com/yetone/alma/desktop-native/internal/ledger"
 	"github.com/yetone/alma/desktop-native/internal/sidecar"
 )
 
@@ -45,6 +45,8 @@ type cmpState struct {
 	// /api/models with capabilities (a.models only has the names).
 	models        []api.CmpModel
 	modelsSig     string
+	modelsTries   int // reads of the list that failed in a row
+	modelsTriedAt time.Time
 	modelsLoading bool
 
 	queue      map[string][]*cmpQueued
@@ -120,6 +122,7 @@ type cmpState struct {
 	modelKbd  bool           // the highlight moved by key: scroll it into view
 	modelList ui.ListState   // the picker's rows: only those in view are built
 	modelRows []cmpModelItem // what modelList shows, for its Key
+	folds     foldRows       // the providers opening and shutting, here and in settings' picker
 	effortP   cmpHover
 	effortIn  bool
 	capsIn    bool
@@ -162,7 +165,6 @@ type cmpState struct {
 	// the Tools & Skills popover: the MCP section, its measured height,
 	// and a refresh in flight
 	capsMCPOpen bool
-	capsMCPH    float32
 	capsRefresh bool
 	mcpTools    []api.CmpMCPTool
 
@@ -357,18 +359,67 @@ func (a *App) cmpLoadModels() {
 	if sig == s.modelsSig || s.modelsLoading || a.client == nil {
 		return
 	}
+	if s.modelsTries > 0 && time.Since(s.modelsTriedAt) < modelsRetryWait(s.modelsTries, s.modelOpen && len(s.models) == 0) {
+		return
+	}
 	s.modelsLoading = true
 	cl := a.client
 	go func() {
 		ms, err := cl.CmpModels(a.ctx)
 		a.update(func() {
 			s.modelsLoading = false
-			s.modelsSig = sig
-			if err == nil {
-				s.models = ms
+			if a.client != cl {
+				return
 			}
+			// A read that failed is read again. Taken as read, it left the
+			// picker with no model in it until the app was started again
+			// (GitHub: alma-releases#1185). The same goes for an answer with
+			// nothing in it while the app's own list, read from the same
+			// address, has models.
+			if err != nil || len(ms) == 0 && len(a.models) > 0 && s.modelsTries < modelsEmptyTries {
+				if err != nil {
+					log.Printf("composer models: %v", err)
+				}
+				s.modelsTries++
+				s.modelsTriedAt = time.Now()
+				a.modelsRetryWake(modelsRetryWait(s.modelsTries, s.modelOpen && len(s.models) == 0))
+				return
+			}
+			s.modelsTries = 0
+			s.modelsSig = sig
+			s.models = ms
 		})
 	}()
+}
+
+// modelsRetryFirst is the wait after the first failed read.
+var modelsRetryFirst = time.Second
+
+// modelsEmptyTries is how often an empty answer is asked for again.
+const modelsEmptyTries = 4
+
+// modelsRetryWait is how long the nth failed read of the models waits before
+// the next: 1, 2, 4 … 30 seconds, and 2 at most while someone is looking at
+// an empty picker.
+func modelsRetryWait(n int, looking bool) time.Duration {
+	d := 30 * time.Second
+	if n < 6 {
+		d = modelsRetryFirst << max(n-1, 0)
+	}
+	if looking {
+		d = min(d, 2*time.Second)
+	}
+	return d
+}
+
+// modelsRetryWake draws once more after d: a read that waits is asked for by
+// the composer's frame, and a still window draws none.
+func (a *App) modelsRetryWake(d time.Duration) {
+	time.AfterFunc(d+20*time.Millisecond, func() {
+		if a.ctx == nil || a.ctx.Err() == nil {
+			a.onUI(a.redrawAll)
+		}
+	})
 }
 
 func (a *App) cmpModel(key string) *api.CmpModel {
@@ -997,7 +1048,11 @@ func (a *App) cmpSubmit(key, text string) bool {
 	}
 	if rest, ok := cmpNewCommand(text); ok {
 		if bot := a.botDMFor(key); bot != nil {
-			a.botNewChat(bot.ID, rest) // bots_new_chat.go
+			if a.botTopicFor(key) != nil { // a topic's, never the bot's main chat
+				a.botNewTopic(bot.ID, key, rest) // bots_topics.go
+			} else {
+				a.botNewChat(bot.ID, rest) // bots_new_chat.go
+			}
 			return true
 		}
 	}
@@ -1005,15 +1060,8 @@ func (a *App) cmpSubmit(key, text string) bool {
 		a.cmpFork(key) // composer_fork_cmd.go
 		return true
 	}
-	if t, sel, changed, ok := a.cmpSkillCommand(key, text); ok {
+	if t, ok := a.cmpSkillCommand(key, text); ok { // composer_fork_cmd.go
 		text = t
-		if changed && key != "" {
-			a.cmpSkillCommandSend(key, text, sel) // composer_fork_cmd.go
-			return true
-		}
-		if changed {
-			a.cmp.skills[key] = &sel // the new thread is made with it
-		}
 	}
 	atts := a.cmpTakeReadyAtts(key, false)
 	if strings.TrimSpace(strings.ToLower(text)) == "/compact" {
@@ -1055,7 +1103,7 @@ func (a *App) cmpSubmit(key, text string) bool {
 	}
 	// c2: QuickChat steers the running turn; elsewhere the follow-up
 	// setting picks, and ⌘↩ does the other
-	if key != "" && a.generating[key] && a.cmpFollowUpSteers() {
+	if key != "" && a.generating[key] && a.cmpFollowUpSteers(key) {
 		a.cmpSend(key, "steer_generation", text, atts, nil)
 		return true
 	}
@@ -1074,15 +1122,21 @@ func (a *App) cmpSubmit(key, text string) bool {
 // cmpFollowUpSteers reports whether a submit while a reply runs steers
 // it rather than queueing: chat.followUpBehavior ("queue" by default) for
 // the send key, its opposite for ⌘↩, always steer in QuickChat.
-func (a *App) cmpFollowUpSteers() bool {
+func (a *App) cmpFollowUpSteers(key string) bool {
 	if a.qwQuickChat() {
 		return true
 	}
-	return a.followUpSteerDefault() != a.cmp.steerOnce
+	return a.followUpSteerDefault(key) != a.cmp.steerOnce
 }
 
-// followUpSteerDefault is whether the send key steers a running reply.
-func (a *App) followUpSteerDefault() bool {
+// followUpSteerDefault is whether the send key steers key's running reply.
+// The personal agent's main conversation coordinates work that goes on for
+// long, so it hears what is said to it at once, whatever the setting says
+// for other chats (yetone/alma#1440), except while it compacts.
+func (a *App) followUpSteerDefault(key string) bool {
+	if a.persThread(key) {
+		return !a.cmpCompacting(key)
+	}
 	v, _ := a.settingAt("chat.followUpBehavior").(string)
 	return v == "steer"
 }
@@ -1186,7 +1240,7 @@ func (a *App) cmpSend(key, typ, text string, atts []*cmpAtt, onErr func(error)) 
 		return
 	}
 	ts := a.state(key)
-	oid := ledger.OptimisticID(strconv.FormatInt(nowMs(), 10))
+	oid := nextOptimisticID()
 	depth := 0
 	if ts.data != nil {
 		depth = len(ts.data.Messages)
@@ -1327,7 +1381,7 @@ func (a *App) cmpCreateAndSend(text string, atts []*cmpAtt) {
 		a.update(func() {
 			a.cmp.submitting = false
 			if err != nil {
-				a.showError("Couldn't start the chat: " + err.Error()) // n1: cb04d19b
+				a.showError(i18n.T("errors.startChat", "Couldn't start the chat: {{error}}", "error", err.Error())) // n1: cb04d19b
 				a.draft[""] = text
 				a.cmp.atts[""] = append(atts, a.cmp.atts[""]...)
 				a.cmp.permPending = pm

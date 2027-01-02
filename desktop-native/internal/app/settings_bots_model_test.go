@@ -53,16 +53,32 @@ func TestBotEffortOpts(t *testing.T) {
 	check("p:plain", "high", "", "high")
 }
 
+func TestBotEffortAutosavePatch(t *testing.T) {
+	was := botEdit{slug: "writer", model: "cli:model", effort: "high"}
+	now := was
+	now.slug = "editor"
+	if got := now.patch(was); len(got) != 1 || got["slug"] != "editor" {
+		t.Fatalf("editing the handle also changed the model or effort: %v", got)
+	}
+	now = was
+	now.effort = "off"
+	if got := now.patch(was); len(got) != 1 || got["reasoningEffort"] != "off" || now.wait(was) != 0 {
+		t.Fatalf("Off should be saved immediately: %v", got)
+	}
+}
+
 func TestBotEditorSavesAndClearsReasoningEffort(t *testing.T) {
 	s, sh, st := newSlowBots(t)
+	sh.frames(20)
 	save := func(from, to, want string) {
 		t.Helper()
 		sh.click(t, from)
 		sh.frames(15)
 		sh.click(t, to)
-		sh.frames(3)
-		sh.click(t, "Save profile")
-		sh.until(t, "the saved profile", func() bool { return !st.busy && !sh.a.bots.loading })
+		sh.until(t, "the autosaved effort", func() bool {
+			return st.base.effort == want && !st.saves.sending && !sh.a.bots.loading
+		})
+		sh.frames(20)
 		if b := sh.a.botByID("writer"); st.editEffort != want || botEditOf(b).effort != want {
 			t.Fatalf("editor = %q, saved = %q, want %q", st.editEffort, botEditOf(b).effort, want)
 		}
@@ -71,7 +87,7 @@ func TestBotEditorSavesAndClearsReasoningEffort(t *testing.T) {
 	save("High", "Automatic", "")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.puts) != 2 || s.puts[0]["reasoningEffort"] != "high" {
+	if len(s.puts) != 2 || len(s.puts[0]) != 1 || len(s.puts[1]) != 1 || s.puts[0]["reasoningEffort"] != "high" {
 		t.Fatalf("profile saves: %v", s.puts)
 	}
 	if v, ok := s.puts[1]["reasoningEffort"]; !ok || v != nil {

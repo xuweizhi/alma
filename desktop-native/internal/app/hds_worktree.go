@@ -93,8 +93,11 @@ func (a *App) hdsOpenWorktree(ws herdr.Workspace) {
 	d := &a.hds.worktree
 	*d = hdsWorktreeDlg{open: true, pres: d.pres, ws: ws, on: ws.Worktree.On, base: ws.Worktree.Base, seq: d.seq + 1}
 	st, seq := a.hdsSelected().Store, d.seq
-	if st == nil || ws.Machine != "" { // Herdr Core makes no worktree on another machine
+	if st == nil {
 		return
+	}
+	if ws.Machine != "" {
+		a.hdsAskMachineAgents(st, ws.Machine) // for hdsGoWorktree
 	}
 	go func() {
 		list, err := st.Worktrees(a.ctx, ws.ID)
@@ -126,8 +129,8 @@ func (a *App) hdsGoWorktree(sel hdsSel, w *herdr.Worktree) {
 		}
 		return
 	}
-	host, agent, seq := sel.Host.ID, a.hdsFallbackAgent(sel.State.Installed), d.seq
-	folder, base := sel.State.Snapshot.WorkspaceFolder(d.ws), d.base
+	host, agent, seq := sel.Host.ID, a.hdsFallbackAgent(a.hdsInstalledFor(sel, d.ws)), d.seq
+	folder, base, machine := sel.State.Snapshot.WorkspaceFolder(d.ws), d.base, d.ws.Machine
 	label, path := "", ""
 	d.opening, d.err = hdsWtNew, ""
 	if w != nil {
@@ -143,9 +146,9 @@ func (a *App) hdsGoWorktree(sel hdsSel, w *herdr.Worktree) {
 			err  error
 		)
 		if path != "" {
-			pane, err = st.NewWorkspace(a.ctx, label, path, "", nil)
+			pane, err = st.NewWorkspaceOn(a.ctx, machine, label, path, "", nil, "")
 		} else {
-			pane, err = st.NewWorktreeWorkspace(a.ctx, folder, base)
+			pane, err = st.NewWorktreeWorkspace(a.ctx, machine, folder, base)
 		}
 		a.update(func() {
 			here := d.seq == seq && d.open
@@ -377,6 +380,9 @@ type hdsCreating struct {
 	account         string
 	accountRestored bool
 	accountPop      cmpHover
+	// farAccounts: the logins on the machine ws is on (hd_far_new.go).
+	farAccounts []herdr.AgentAccount
+	farAsked    bool
 }
 
 // hdsWtLine is a step in the creating log; shown once it has played its
@@ -719,7 +725,7 @@ func (a *App) hdsLazyPage(c *ui.Context, p *theme.Palette, sel hdsSel, cr *hdsCr
 	ps := cr.paneSt(a, sel)
 	pane := ps.sel.Pane
 	ui.Column(c.Key("hdc-main")).Grow(1).FillWidth().FillHeight().MinHeight(0).MinWidth(0).Children(func() {
-		a.hdsLazyHeader(c, p, cr, pane)
+		a.hdsLazyHeader(c, p, sel, cr, pane)
 		chatCol := ui.Column(c.Key("hdc-chat")).Grow(1).MinHeight(0).FillWidth().Padding(0, 0, 9.75, 9.75)
 		colW, _ := a.paneHdcColWidths(chatCol, nil, chatCol.LayoutBounds().W)
 		rowsL, rowsR, botL, botR := a.hdcColumn(colW)
@@ -748,7 +754,7 @@ func (a *App) hdsLazyPage(c *ui.Context, p *theme.Palette, sel hdsSel, cr *hdsCr
 				a.cmpNoteFree(wrap)
 				wrap.Children(func() {
 					ui.Scroll(c.Key("hdc-scroll")).TrackScroll(sc).Absolute().Left(0).Top(0).Right(0).Bottom(0).Children(func() {
-						ui.Column(c.Key("hdc-rows")).FillWidth().Gap(18).Padding(19.5, rowsR, 19.5, rowsL).LineHeight(1.4).Children(func() {
+						ui.Column(c.Key("hdc-rows")).FillWidth().Gap(chatBlock).Padding(19.5, rowsR, 19.5, rowsL).LineHeight(1.4).Children(func() {
 							hdcRise(c, "pending-msg", 10, 320*time.Millisecond, true, func() {
 								a.hdcUserBubble(c, p, ps, &cr.pendingItem)
 							})
@@ -766,7 +772,7 @@ func (a *App) hdsLazyPage(c *ui.Context, p *theme.Palette, sel hdsSel, cr *hdsCr
 	})
 }
 
-func (a *App) hdsLazyHeader(c *ui.Context, p *theme.Palette, cr *hdsCreating, pane herdr.ChatPane) {
+func (a *App) hdsLazyHeader(c *ui.Context, p *theme.Palette, sel hdsSel, cr *hdsCreating, pane herdr.ChatPane) {
 	head := ui.Row(c.Key("hdc-head")).Height(39).Shrink(0).AlignItems(ui.Center).Gap(9.75).PaddingStart(22).PaddingEnd(18)
 	if a.cv.barStart > 0 && sbNavInCluster() {
 		head.Margin(-topBarH+chromeMid-39/2, 0, 0, 0).PaddingStart(max(a.cv.barStart, 22)).PaddingEnd(a.hdcHeadEnd(p.Dark)).DragWindow()
@@ -774,13 +780,15 @@ func (a *App) hdsLazyHeader(c *ui.Context, p *theme.Palette, cr *hdsCreating, pa
 	head.Children(func() {
 		ui.Row(c.Key("hdc-title")).MinWidth(0).Shrink(1).ClipX().AlignItems(ui.Center).Gap(6.5).Children(func() {
 			if pane.WorkspaceLabel != "" {
-				ui.Text(c, pane.WorkspaceLabel).FontSize(13).LineHeight(16.25 / 13).TextColor(p.MutedForeground).Shrink(0).SingleLine()
-				ui.Text(c, "/").FontSize(12).TextColor(p.MutedForeground.Alpha(.5)).Shrink(0)
+				a.hdcHeaderSpace(c, p, sel, pane.WorkspaceID, pane.WorkspaceLabel)
 			}
 			hdcHeaderAgentMark(c, p, pane)
 			ui.Text(c, pane.ConversationTitle()).FontSize(13).LineHeight(16.25 / 13).FontWeight(500).TextColor(p.Foreground).
 				SingleLine().Ellipsis("…").MinWidth(0).Shrink(1)
 		})
+		if a.hdsAllHostsOn(sel) { // which of them it starts on (hds_newtab_host.go)
+			hdsNewOnName(c, p, hdsHostName(sel.Host), textXs, 160)
+		}
 		if cr.worktree {
 			tag := strings.TrimSpace(cr.ws.Worktree.Base)
 			if tag == "" {
@@ -955,11 +963,14 @@ func (a *App) hdsLazyComposer(c *ui.Context, p *theme.Palette, sel hdsSel, cr *h
 		matches = herdr.MatchSlashCommands(herdr.MergeSlashCommands(builtins, d.own), query)
 	}
 	mSigil := herdr.MentionSigil(agent)
-	mQuery, mAt, mAsked := "", 0, false
-	if !asked && mSigil != "" {
-		mQuery, mAt, mAsked = herdr.MentionQueryOf(mSigil, d.text)
+	var at hdcAt
+	if !asked && backend != nil && cr.cwd != "" {
+		b, cwd, machine := backend, cr.cwd, cr.ws.Machine
+		at = a.hdcAtCaret(d, agent, func(ctx context.Context, q string) []herdr.SlashCommand {
+			return b.FilesMatching(ctx, "", cwd, machine, q)
+		})
 	}
-	if backend != nil && mSigil != "" && (d.mentionsFor != ownKey || (mAsked && time.Since(d.mentionsAt) >= time.Minute)) {
+	if backend != nil && mSigil != "" && (d.mentionsFor != ownKey || (at.sigil == mSigil && time.Since(d.mentionsAt) >= time.Minute)) {
 		d.mentionsFor, d.mentionsAt = ownKey, time.Now()
 		b, cwd := backend, cr.cwd
 		go func() {
@@ -974,8 +985,8 @@ func (a *App) hdsLazyComposer(c *ui.Context, p *theme.Palette, sel hdsSel, cr *h
 		}()
 	}
 	sigil := "/"
-	if mAsked {
-		sigil, matches = mSigil, herdr.MatchMentions(mSigil, d.mentions, mQuery)
+	if at.sigil != "" {
+		sigil, matches = at.sigil, at.matches
 	}
 	if d.closed && d.closedAt != d.text {
 		d.closed = false
@@ -985,11 +996,11 @@ func (a *App) hdsLazyComposer(c *ui.Context, p *theme.Palette, sel hdsSel, cr *h
 		d.sel = 0
 	}
 	pick := func(cmd herdr.SlashCommand) {
-		if mAsked {
-			d.text = d.text[:mAt] + herdr.MentionText(mSigil, cmd.Name) + " "
-		} else {
-			d.text = "/" + cmd.Name + " "
+		if at.sigil != "" {
+			d.take(at, cmd)
+			return
 		}
+		d.text = "/" + cmd.Name + " "
 		d.caret, d.focus = utf8.RuneCountInString(d.text), true
 	}
 
@@ -1106,6 +1117,7 @@ func (a *App) hdsLazyComposer(c *ui.Context, p *theme.Palette, sel hdsSel, cr *h
 			if cr.typing = ta.Focused(); cr.typing {
 				_, cr.caret = ta.TextSelection()
 			}
+			d.noteCaret(c, ta)
 			d.hdcMarks(c, ta, p, builtins, mSigil) // cmp_marks.go
 			a.cmpExpandHeight(c, ta, exp, 44, false)
 			taBox.Children(func() { a.cmpExpandButton(c, p, taBox, card, ta, exp, 6.5) })
@@ -1133,8 +1145,8 @@ func (a *App) hdsLazyComposer(c *ui.Context, p *theme.Palette, sel hdsSel, cr *h
 				}
 				if cr.pending == "" {
 					l := a.hdsLaunchOf(cr, ps.sel.Backend)
+					a.hdsLazyPermChip(c, p, cr, l) // the shield first, as in a running chat's row
 					a.hdsLaunchPickers(c, p, l, cr.busy)
-					a.hdsLazyPermChip(c, p, cr, l)
 					a.hdsAccountChip(c, p, cr)
 				}
 				ui.Box(c.Key("spacer")).Grow(1)

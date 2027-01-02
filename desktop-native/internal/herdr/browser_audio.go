@@ -72,8 +72,24 @@ func decodeRemoteAudio(b []byte) ([]float32, bool) {
 	return out, true
 }
 
+// soundPace is how a stream's sound is queued, in frames at its rate.
+type soundPace struct {
+	rate int
+	// pre is held before playing, at the start and after running dry;
+	// ahead is handed to the player ahead of what is heard.
+	pre, ahead int
+	// dry: with nothing queued and no more than this handed over unheard,
+	// the sound ran dry. Negative: as soon as nothing is queued.
+	dry int
+	// More than max queued: the oldest goes, down to keep.
+	max, keep int
+}
+
+var browserPace = soundPace{rate: remoteAudioRate, pre: remoteAudioPrebuffer, ahead: remoteAudioAhead, dry: -1, max: remoteAudioMax, keep: remoteAudioKeep}
+
 // remoteAudio is the sound's queue, read by the player as its decoder.
 type remoteAudio struct {
+	pace    soundPace
 	mu      sync.Mutex
 	q       []float32 // interleaved stereo
 	filling bool      // held until the prebuffer is in
@@ -82,15 +98,17 @@ type remoteAudio struct {
 	heard   func() int64 // frames the player has played
 }
 
-func newRemoteAudio() *remoteAudio { return &remoteAudio{filling: true} }
+func newRemoteAudio() *remoteAudio { return newPacedAudio(browserPace) }
+
+func newPacedAudio(p soundPace) *remoteAudio { return &remoteAudio{pace: p, filling: true} }
 
 // push queues a chunk's samples.
 func (r *remoteAudio) push(s []float32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.q = append(r.q, s...)
-	if len(r.q) > 2*remoteAudioMax {
-		r.q = append(r.q[:0], r.q[len(r.q)-2*remoteAudioKeep:]...)
+	if len(r.q) > 2*r.pace.max {
+		r.q = append(r.q[:0], r.q[len(r.q)-2*r.pace.keep:]...)
 	}
 }
 
@@ -101,7 +119,7 @@ func (r *remoteAudio) reset() {
 	r.mu.Unlock()
 }
 
-func (r *remoteAudio) SampleRate() int               { return remoteAudioRate }
+func (r *remoteAudio) SampleRate() int               { return r.pace.rate }
 func (r *remoteAudio) Channels() int                 { return 2 }
 func (r *remoteAudio) SetPosition(frame int64) error { return nil }
 func (r *remoteAudio) Len() int64                    { return -1 }
@@ -116,16 +134,16 @@ func (r *remoteAudio) Read(buf []float32) (int, error) {
 			r.mu.Unlock()
 			return 0, io.EOF
 		}
-		if len(r.q) == 0 {
-			r.filling = true
-		} else if r.filling && len(r.q) >= 2*remoteAudioPrebuffer {
-			r.filling = false
-		}
 		ahead := r.out
 		if r.heard != nil {
 			ahead -= r.heard()
 		}
-		if !r.filling && ahead < remoteAudioAhead {
+		if len(r.q) == 0 {
+			r.filling = r.filling || r.pace.dry < 0 || ahead <= int64(r.pace.dry)
+		} else if r.filling && len(r.q) >= 2*r.pace.pre {
+			r.filling = false
+		}
+		if !r.filling && len(r.q) > 0 && ahead < int64(r.pace.ahead) {
 			n := copy(buf[:len(buf)/2*2], r.q)
 			r.q = r.q[:copy(r.q, r.q[n:])]
 			r.out += int64(n / 2)
@@ -152,7 +170,7 @@ var remoteAudioOut = func(d *remoteAudio) (setVolume func(float64), stop func())
 	}
 	p := audio.NewPlayer(d)
 	d.mu.Lock()
-	d.heard = func() int64 { return int64(p.Position().Seconds() * remoteAudioRate) }
+	d.heard = func() int64 { return int64(p.Position().Seconds() * float64(d.pace.rate)) }
 	d.mu.Unlock()
 	p.Play()
 	return func(v float64) { p.SetVolume(v) }, p.Close
@@ -189,12 +207,12 @@ func (l *BrowserLive) sound(msg map[string]any) {
 		setVolume, stop := remoteAudioOut(a)
 		l.mu.Lock()
 		l.setVolume, l.stopAudio = setVolume, stop
-		muted, closed := l.st.Muted, l.closed
+		gain, closed := l.gain(), l.closed
 		l.mu.Unlock()
 		if closed && stop != nil {
 			stop()
-		} else if muted && setVolume != nil {
-			setVolume(0)
+		} else if gain != 1 && setVolume != nil {
+			setVolume(gain)
 		}
 	}
 	if !heard && l.onChange != nil {
@@ -202,18 +220,31 @@ func (l *BrowserLive) sound(msg map[string]any) {
 	}
 }
 
+// gain is what the tab's sound is played at. Under mu.
+func (l *BrowserLive) gain() float64 {
+	if l.st.Muted {
+		return 0
+	}
+	return soundGain(l.st.Volume)
+}
+
 // SetMuted silences the tab here (it still plays there).
 func (l *BrowserLive) SetMuted(muted bool) {
+	l.turn(func(st *BrowserLiveState) { st.Muted = muted })
+}
+
+// SetVolume is how loud the tab plays here, 0 to 1.
+func (l *BrowserLive) SetVolume(v float64) {
+	l.turn(func(st *BrowserLiveState) { st.Volume = v })
+}
+
+func (l *BrowserLive) turn(set func(*BrowserLiveState)) {
 	l.mu.Lock()
-	l.st.Muted = muted
-	setVolume := l.setVolume
+	set(&l.st)
+	setVolume, gain := l.setVolume, l.gain()
 	l.mu.Unlock()
 	if setVolume != nil {
-		v := 1.0
-		if muted {
-			v = 0
-		}
-		setVolume(v)
+		setVolume(gain)
 	}
 	if l.onChange != nil {
 		l.onChange()

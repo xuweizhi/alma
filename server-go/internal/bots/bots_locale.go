@@ -1,6 +1,9 @@
 package bots
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // Bots created from a template used to be English no matter the UI language:
 // the template copy is authored in English, so a Chinese (or Japanese /
@@ -228,4 +231,29 @@ func localizedStarterSoul(code, name, role string) string {
 		"## Evolved Traits", // soulgrow finds the section by this heading
 		"",
 	}, "\n")
+}
+
+// PositionSoul is the SOUL.md of a bot hired for a position: who it is, what
+// it does and where the project is, in the person's language.
+func (r *Registry) PositionSoul(ctx context.Context, name, who string, app BotApplication) string {
+	code := botTemplateLanguage(r.language(ctx))
+	soul := localizedStarterSoul(code, name, who)
+	head := map[string][2]string{
+		"zh": {"## 我的职责", "项目文件夹："}, "ja": {"## 担当", "プロジェクトのフォルダ："}, "ru": {"## Мои обязанности", "Папка проекта: "},
+	}[code]
+	if head[0] == "" {
+		head = [2]string{"## What I Do", "The project's folder: "}
+	}
+	var b strings.Builder
+	for _, d := range app.Duties {
+		b.WriteString("- " + d + "\n")
+	}
+	if app.ProjectPath != "" {
+		b.WriteString("- " + head[1] + app.ProjectPath + "\n")
+	}
+	if b.Len() == 0 {
+		return soul
+	}
+	at := strings.Index(soul, "\n## Evolved Traits")
+	return soul[:at+1] + head[0] + "\n" + b.String() + "\n" + soul[at+1:]
 }

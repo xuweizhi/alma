@@ -122,6 +122,49 @@ extension HerdrSnapshot {
         }
         return s
     }
+
+    /// The Herdr Core of the computer this came from, as its own panes say.
+    var core: String? {
+        panes.first { $0.farMachine == nil && $0.machineID?.isEmpty == false && $0.terminalID?.isEmpty == false }?.machineID
+    }
+
+    /// The panes that run on the computers with these Herdr Cores, listed
+    /// here as well because the cores are connected (`hc machine add`), and
+    /// what this computer calls those computers. A tab with a pane of its own
+    /// stays, and so does one a chat of its own started, under that chat
+    /// (`parents`: each tab's, asked for only when there are such panes).
+    /// As herdr.Snapshot.WithoutCores on the desktop.
+    func copies(of cores: Set<String>, parents: () -> [String: String]) -> (panes: Set<String>, machines: Set<String>) {
+        guard !cores.isEmpty else { return ([], []) }
+        var theirs: [String: Bool] = [:], machines = Set<String>()
+        for p in panes {
+            let far = p.machineID.map(cores.contains) == true ? p.farMachine : nil
+            if let far { machines.insert(far) }
+            theirs[p.tabID] = far != nil && theirs[p.tabID] != false
+        }
+        guard !machines.isEmpty else { return ([], []) }
+        let parents = parents()
+        func underOwn(_ tab: String) -> Bool {
+            var at = tab
+            for _ in 0..<8 {
+                guard let up = parents[at] else { return false }
+                if theirs[up] != true { return true }
+                at = up
+            }
+            return false
+        }
+        let gone = Set(theirs.filter { $0.value && !underOwn($0.key) }.keys)
+        return (Set(panes.filter { gone.contains($0.tabID) }.map(\.id)), machines)
+    }
+
+    /// Without `copies`, nor the workspaces on those computers left empty.
+    func without(_ copies: (panes: Set<String>, machines: Set<String>)) -> HerdrSnapshot {
+        guard !copies.machines.isEmpty else { return self }
+        var s = without(copies.panes)
+        let held = Set(s.tabs.map(\.workspaceID))
+        s.workspaces.removeAll { w in w.machine.map(copies.machines.contains) == true && !held.contains(w.id) }
+        return s
+    }
 }
 
 /// The agents of the computers the list shows, read as one: each read is
@@ -144,6 +187,19 @@ struct AgentFleet {
     /// just now (ListHold); nil: as it is.
     var held: [String: HerdrSnapshot]?
 
+    /// The Herdr Cores of the paired computers that aren't listed, when the
+    /// list's filter names one computer. With the cores connected, that one
+    /// lists the others' chats among its own: picking a computer showed the
+    /// chats of all of them. A computer that isn't paired has no list of its
+    /// own, so its chats stay.
+    var elsewhere: Set<String> = []
+
+    /// What `m` lists of the computers in `elsewhere`, by its own ids.
+    private func copies(in m: Member) -> (panes: Set<String>, machines: Set<String>) {
+        let s = shown(m)
+        return s.copies(of: elsewhere) { AgentSwarmTeam.parents(s, m.model.swarms) }
+    }
+
     init(_ members: [Member]) { self.members = members }
 
     private func shown(_ m: Member) -> HerdrSnapshot { held?[m.id] ?? m.model.snapshot }
@@ -157,7 +213,7 @@ struct AgentFleet {
     /// order. Merged on each read: a page reads it once per update.
     /// Single local computer fast path avoids allocating arrays or checking mirrors.
     var snapshot: HerdrSnapshot {
-        if members.count == 1, members[0].scope == nil { return shown(members[0]) }
+        if let m = single { return shown(m).without(copies(in: m)).scoped(m.scope) }
         return .merged(members.map { ($0.scope, shown($0)) }).without(mirrored)
     }
 
@@ -168,9 +224,10 @@ struct AgentFleet {
     /// different titles. A terminal is the same one where its core's id and
     /// its address there agree (electron/herdr/core-ids.ts), never by its
     /// title; the copy its own computer serves stays, and another
-    /// computer's copy shows while its own one isn't answering.
+    /// computer's copy shows while its own one isn't answering. With one
+    /// computer listed: the panes of the ones in `elsewhere`.
     var mirrored: Set<String> {
-        guard many else { return [] }
+        if let m = single { return Set(copies(in: m).panes.map { HerdrScope.scoped($0, m.scope) }) }
         var own: [String: String] = [:]
         for m in members where m.model.connected && m.model.live && m.model.herdrOnline {
             for p in shown(m).panes {
@@ -436,6 +493,12 @@ struct AgentFleet {
         return out
     }
 
+    /// One space's logo, from any of the workspaces it stands for.
+    func workspaceIcon(of ws: HerdrWorkspace) -> UIImage? {
+        guard let icons = member(for: ws.id)?.model.workspaceIcons, !icons.isEmpty else { return nil }
+        return ws.local.ids.lazy.compactMap { icons[$0] }.first
+    }
+
     /// Every muted space, as the list knows them.
     var muted: Set<String> {
         Set(members.flatMap { m in (m.model.muted ?? []).map { HerdrScope.scoped($0, m.scope) } })
@@ -658,10 +721,10 @@ struct AgentFleet {
     }
 
     /// The chats' own words, asked of every computer listed.
-    func searchChats(_ query: String) async -> [String: String] {
+    func searchChats(_ query: String) async -> [String: AgentSearch.Said] {
         // Every computer asked at once, the answers read in order.
         let asks = members.map { m in (m.scope, Task { await m.model.searchChats(query) }) }
-        var out: [String: String] = [:]
+        var out: [String: AgentSearch.Said] = [:]
         for (scope, ask) in asks {
             for (k, v) in await ask.value where out[HerdrScope.scoped(k, scope)] == nil { out[HerdrScope.scoped(k, scope)] = v }
         }

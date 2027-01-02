@@ -60,7 +60,11 @@ func (a *App) w5Page(p *theme.Palette) ui.Color {
 // user message, so that the copy button's patch is the block's own colour
 // there too and not a lighter square cut into it.
 func (a *App) w5CodeBlockOn(c *ui.Context, b *markdown.CodeBlockView, p *theme.Palette, bg ui.Color) bool {
-	key := fmt.Sprintf("code:%p:%d", &a.md, b.Index)
+	msgID := ""
+	if a.msgPass.m != nil {
+		msgID = a.msgPass.m.ID
+	}
+	key := fmt.Sprintf("code:%p:%s:%d", &a.md, msgID, b.Index)
 	copiedAt := a.copiedAt[key]
 	copied := !copiedAt.IsZero() && c.Now().Sub(copiedAt) < 2*time.Second
 	fill := w5CodeFill(p)
@@ -109,6 +113,9 @@ func (a *App) w5CodeBlockOn(c *ui.Context, b *markdown.CodeBlockView, p *theme.P
 		size := float32(msgProseCodeSize)
 		if a.msgClassicProse() {
 			size = textSm // classic: a step under the 13px text, as before
+		}
+		if a.codeScale > 0 { // in a chat's text: msg_textsize.go
+			size *= a.codeScale
 		}
 		body.Children(func() { b.Body(c).FontSize(size) })
 		mcCopySweep(c, body, copiedAt, mcSweepFill(p), sweepPadY, size*msgProseCodeLine)

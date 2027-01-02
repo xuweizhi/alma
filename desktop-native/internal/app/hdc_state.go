@@ -94,6 +94,9 @@ type hdcPaneSt struct {
 	// sentFiles: the files `alma send` gave the user (hdc_filecards.go), so a
 	// reply naming one again adds no second card.
 	sentFiles map[string]bool
+	// farTexts: the replies of a chat on another computer, with links only
+	// for the files it has (hdc_farlinks.go).
+	farTexts map[hdcReplyLinkKey]*hdcFarText
 	// pendingCalls: the chat's tool calls still waiting (herdr.PendingCalls),
 	// set by the chat view while a question is up; the prompt banner's
 	// reads, off the UI thread, put the question in their words.
@@ -172,6 +175,8 @@ type hdcPaneSt struct {
 	olderKeepID     string    // last item id when olderKeep was set
 	olderShiftFrame uint64    // frame on which an older page shifted scroll.Y into flow
 	olderRetryAt    time.Time // backoff for auto-load after a failed/empty LoadOlder fetch
+	olderFails      int       // pages in a row that didn't come (hdcOlderFailed)
+	topFrame        uint64    // last frame that built another top than the one before it (hdcOlderNear)
 
 
 	// builtFrame is the last frame that built this chat; warm, how many
@@ -190,7 +195,8 @@ type hdcPaneSt struct {
 
 	echoes          []herdr.LocalCommandEcho
 	echoSeq         int    // counts the composer's sends (hdcEchoIfUnrecorded)
-	panelStop       func() // hdc_agypanel.go: ends the watch on agy's panel
+	panelStop       func() // hdc_agypanel.go: ends the watch on the agent's panel
+	codexRest       string // Codex's screen as the last message went, no panel up
 	suggestion      string
 	replies         []string // hdc_replies.go: what the finished turn suggests sending next
 	statusLine      *herdr.StatusLine
@@ -246,6 +252,8 @@ type hdcPaneSt struct {
 	// the question shows while it stays blocked, whatever the screen and the
 	// chat say (hdcBlockedError).
 	refused bool
+	// quickSending while a tool row's /model or /compact is on its way.
+	quickSending bool
 	// focusComposer: PromptBanner's onChat; the composer takes focus.
 	focusComposer bool
 	// newUntil, newShown: a pane Alma just made (n3b_screen.go) opens on

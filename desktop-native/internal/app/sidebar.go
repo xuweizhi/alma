@@ -2,6 +2,7 @@ package app
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,12 +19,20 @@ import (
 func (a *App) sidebar(c *ui.Context, p *theme.Palette, op float32) {
 	a.sbMotionTick(c)
 	a.f6.inSide = false
-	a.ux3Begin()          // ⌘1–9 (ux3_jump.go)
+	a.ux3Begin() // ⌘1–9 (ux3_jump.go)
+	if r := a.rcRoot(); r.cvRoute() == ibxRoute {
+		r.ibxCard(c, p, op) // ibx_list.go
+		return
+	}
 	if a.hdsSidebarOn() { // herdr: the agents' sidebar (hds_sidebar.go)
 		a.rcRoot().hdsSidebar(c, p, op)
 		return
 	}
-	switch a.sidebarMode {
+	mode := a.sidebarMode
+	if a.rcAllOn() {
+		mode = "" // every computer's chats have one layout (rc_allhosts.go)
+	}
+	switch mode {
 	case "project":
 		a.sbProjectCard(c, p, op)
 	case "gtd":
@@ -38,6 +47,7 @@ func (a *App) sidebar(c *ui.Context, p *theme.Palette, op float32) {
 	} else {
 		a.hdsDialogsAlone(c, p) // hds_dialogs.go
 	}
+	a.sbGtdArchiveDoneDialog(c, p) // sb_undo.go: GTD Done "Archive all" confirm
 }
 
 func (a *App) sbSimpleCard(c *ui.Context, p *theme.Palette, op float32) {
@@ -54,11 +64,18 @@ func (a *App) sbSimpleCard(c *ui.Context, p *theme.Palette, op float32) {
 	defer func() { a.f6.inSide = card.FocusWithin() }() // F6 (ux19_focus.go)
 	card.Children(func() {
 		// The h-12 drag strip; the button cluster floats over it (sbChrome).
-		ui.Box(c).Height(39).Shrink(0).DragWindow()
+		if !a.qq2006SidebarTitleBar(c, p) {
+			ui.Box(c).Height(39).Shrink(0).DragWindow()
+		}
+		a.qq2006ProfileCard(c, p)
 		if !collapsed {
 			a.hdsToggle(c, p, 0) // Alma/Herdr (hds_toggle.go)
 		}
-		a.threadListView(c, p, collapsed)
+		if a.rcAllOn() {
+			a.rcAllList(c, p) // rc_allhosts.go
+		} else {
+			a.threadListView(c, p, collapsed)
+		}
 		if !collapsed {
 			a.sbFooter(c, p)
 		}
@@ -68,32 +85,45 @@ func (a *App) sbSimpleCard(c *ui.Context, p *theme.Palette, op float32) {
 
 // sbFooter is the Simple footer: the More menu and the plan gem.
 func (a *App) sbFooter(c *ui.Context, p *theme.Palette) {
-	a.sbFooterPad(c, p, ui.Color{}, 6.5, 9.7, 6.5, 6.5) // p-2 under the list's own p-2
+	a.sbFooterPad(c, p, 6.5, 9.7, 6.5, 6.5) // p-2 under the list's own p-2
 }
 
-// sbFooterPad is the footer with its mode's padding and top border (a
-// zero color draws none).
-func (a *App) sbFooterPad(c *ui.Context, p *theme.Palette, border ui.Color, pad ...float32) {
-	row := ui.Row(c.Key(sbFootKey{pad[0], pad[1]})).Shrink(0).Padding(pad...).AlignItems(ui.Center)
-	if border != (ui.Color{}) {
-		row.BorderWidth(1, 0, 0, 0).BorderColor(border)
+// sbFooterPad is the footer with its mode's padding. No mode draws a rule
+// over it: Project and Smart once did, and the line came and went with the
+// mode and the tab.
+func (a *App) sbFooterPad(c *ui.Context, p *theme.Palette, pad ...float32) {
+	if a.hdsMergeShows() && !a.ibxShown() {
+		a.hdsPickBar(c, p) // hds_select.go: the agents ticked in the merged list
 	}
+	row := ui.Row(c.Key(sbFootKey{pad[0], pad[1]})).Shrink(0).Padding(pad...).AlignItems(ui.Center)
+	qq2006FooterSkin(row)
 	f := a.sbFootBegin(c, row, sbFootKey{pad[0], pad[1]})
+	var over float32 // how far the QQ foot runs past its end
+	if qq2006On() {
+		if w := row.LayoutBounds().W; w > 0 && f.least > 0 {
+			over = f.least + qq2006FooterGaps - w
+		}
+		row.Height(35).Padding(0, 5).Gap(4)
+		f.need += 90 + qq2006FooterW
+		f.icons += 90 + qq2006FooterW
+	}
 	row.Children(func() {
 		more := a.palMoreButton(c, p) // menus_more.go
 		a.palMoreMenu(c, p, more)
+		a.qq2006FooterExtras(c, p, over > qq2006SpeakerW)
 		a.sxSettingsChip(c, p)           // SettingsWindowChip ml-1 (sx_sidebar.go)
 		a.ux28Pill(c, p)                 // ux28_snooze.go: Snoozed N
-		a.bgRunPill(c, p)                // ux_bg_runs.go: Background N
+		a.bgRunPill(c, p)                // ux_bg_runs.go: background sessions
 		a.ux38Pill(c, p)                 // ux38_archive.go: Archived N
 		a.ux49Dialog(c, p)               // ux49_custom_snooze.go: Snooze until
 		a.ux54Dialog(c, p)               // ux54_pr_checkout.go: Check out pull request
 		a.ux42Filter(c, p)               // ux42_scope_picker.go: filter by project
 		if a.cvUpdateBadgeButton(c, p) { // the update, an icon after More
-			f.need += 4.875 + iconBtn
-			f.icons += 4.875 + iconBtn
+			f.need += footGap + iconBtn
+			f.icons += footGap + iconBtn
 		}
-		host, hosts := a.rcFootHost() // sb_foot_computer.go
+		host, known := a.rcFootHost() // sb_foot_computer.go
+		hosts := known && !host.off
 		q, w := a.quotaHere(), row.LayoutBounds().W
 		taken := f.taken() - 6.5 // the figures bring their own air (quotaMarkPad)
 		if hosts {
@@ -103,16 +133,21 @@ func (a *App) sbFooterPad(c *ui.Context, p *theme.Palette, border ui.Color, pad 
 			f.icons += host.width(c)
 			taken += host.width(c)
 		}
+		f.need += a.quotaLeast(c, q) // one figure comes before the labels
 		ui.Spacer(c)
+		if a.sbFooterUndoCue(c, p, false) {
+			return
+		}
 		a.quotaMarks(c, p, q, w, taken) // quota_glance.go
 		a.pjCrystalDock(c, p)           // CrystalDock ml-auto mr-1, then PluginUpdatesBadge
 		if !hosts {
 			ui.Box(c).Width(3.25).Shrink(0)
 		}
 		a.sbmoPluginBadge(c, p)
-		if hosts {
+		if known {
 			a.rcFootComputer(c, p, host) // whose chat: this computer or another
 		}
+		a.qq2006FooterEnd(c, over <= 0) // qq2006_panel.go: the horn and the speaker
 	})
 	f.end(a, c)
 }
@@ -156,44 +191,35 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 	if !a.selectMode || collapsed {
 		rows = a.sbRows()
 	}
-	var work []int
+	var work, all []int
 	var workFlat, mainFlat []lgFlatRow
-	if !a.selectMode && !collapsed {
-		work, rows = a.inboxSplit(rows) // ux_inbox.go: background work folds into Working
-		// Into last frame's arrays: built every frame, 3,000 chats made
-		// 0.8 MB of garbage a frame (a.sb.flatBuf, a.sb.itemsBuf).
+	expand := func(rows []int) {
+		a.sb.mo.foldIn = &a.sb.mo.folds.simple // sidebar_fold.go
 		mainFlat = a.sbExpandTreeTo(a.sb.flatBuf, rows, true, true)
+		a.sb.mo.foldIn = nil
 		a.sb.flatBuf = mainFlat
 		clear(mainFlat[len(mainFlat):cap(mainFlat)])
-		if len(work) > 0 {
-			workFlat = a.sbExpandTree(work, true, false)
-			// Record depth, kids & Legion leaf placement for rows inside Working without wiping mainFlat's marks.
-			n := &a.leadHub().nest
-			for _, fr := range workFlat {
-				if fr.kind == lgFlatThread {
-					if t := a.sbThread(fr.rowIdx); t != nil {
-						if fr.depth > 0 {
-							n.depth[t.ID] = fr.depth
-						}
-						if fr.kids > 0 {
-							n.kids[t.ID] = fr.kids
-						}
-						if fr.isLeaf {
-							if n.lgLeaf == nil {
-								n.lgLeaf = map[string]lgLeafInfo{}
-							}
-							n.lgLeaf[t.ID] = fr.leaf
-						}
-					}
-				}
-			}
-		}
+	}
+	shown := func() {
 		rows = rows[:0]
 		for _, fr := range mainFlat {
 			if fr.kind == lgFlatThread {
 				rows = append(rows, fr.rowIdx)
 			}
 		}
+	}
+	if !a.selectMode && !collapsed {
+		work, rows = a.inboxSplit(rows) // ux_inbox.go: background work folds into Working
+		// Into last frame's arrays: built every frame, 3,000 chats made
+		// 0.8 MB of garbage a frame (a.sb.flatBuf, a.sb.itemsBuf).
+		if a.sb.mo.folds.simple.moving() {
+			all = slices.Clone(rows) // rows is written over below
+		}
+		expand(rows)
+		if len(work) > 0 {
+			workFlat = a.sbExpandTree(work, true, false)
+		}
+		shown()
 	}
 	mo := &a.sb.mo
 	mo.shown = rows
@@ -203,7 +229,11 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 		lead = 1
 	}
 	a.sb.simpleLead = lead
-	ui.Column(c).Grow(1).Padding(6.5).Children(func() {
+	listCol := ui.Column(c).Grow(1).Padding(6.5)
+	if qq2006On() {
+		qq2006BevelWell(listCol.Margin(4, 4, 4, 4).Padding(4, 6, 4, 6), w3Re(qqC.listBg))
+	}
+	listCol.Children(func() {
 		if a.selectMode && !collapsed {
 			a.selectBar(c, p, vis)
 		}
@@ -214,17 +244,39 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 		}
 		var items []sbSimpleItem
 		if !a.selectMode && !collapsed {
-			items = a.sbBuildSimpleFlatItemsTo(a.sb.itemsBuf, mainFlat)
-			a.sb.itemsBuf = items
-			clear(items[len(items):cap(items)])
+			flatten := func() []sbSimpleItem {
+				mo.foldIn = &mo.folds.simple
+				items = a.sbBuildSimpleFlatItemsTo(a.sb.itemsBuf, mainFlat)
+				mo.foldIn = nil
+				a.sb.itemsBuf = items
+				clear(items[len(items):cap(items)])
+				return items
+			}
+			flatten()
+			if mo.folds.simple.moving() {
+				a.sb.simpleItems = items
+				items = a.sbSimpleFolds().built(func() []sbSimpleItem {
+					expand(all)
+					shown()
+					mo.shown = rows
+					return flatten()
+				})
+			}
 		}
+		a.sbSimpleLink(items)
+		a.sbFlatLink(workFlat) // Working's rows, beside the list's
 		a.sb.simpleItems = items
 		a.ux20RevealCurrent()
 		count := len(rows)
 		if len(items) > 0 {
 			count = len(items)
 		}
-		list := ui.List(c, &a.threadList, lead+count, func(i int) {
+		more := a.sbSimpleFolds().slide()
+		list := ui.List(c, &a.threadList, lead+count+more, func(i int) {
+			if i == lead+count {
+				mo.folds.simple.end(c)
+				return
+			}
 			if i < lead {
 				ui.Column(c.Key("sb-simple-top")).Shrink(0).Children(func() {
 					if pers {
@@ -238,32 +290,36 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 					}
 					if len(work)+inbox.extra > 0 {
 						a.inboxHeader(c, p, len(work)+inbox.extra)
-						if inbox.open {
+						a.sbFoldRows(c, "inbox-fold", inbox.open, func(ui.Element) {
 							_, _, _, denGap := p1DenRow()
-							for _, fr := range workFlat {
-								switch fr.kind {
-								case lgFlatCmd:
-									a.lgCmdRow(c, p, fr.tree, leadNestIndent(fr.depth, denGap))
-								case lgFlatAgent:
-									a.lgAgentRow(c, p, fr.agent, leadNestIndent(fr.depth, denGap))
-								case lgFlatHerdr:
-									ind := lgLeafIndent(fr.leaf.baseDepth, fr.leaf.sessDepth, denGap)
-									guideX := lgLeafGuideX(fr.leaf.baseDepth, denGap)
-									a.lgHerdrSessionRow(c, p, fr.session, ind, guideX, fr.leaf.last)
-								default:
-									if t := a.sbThread(fr.rowIdx); t != nil {
-										if fr.isLeaf {
-											ui.Box(c.Key("lgw:" + t.ID)).Children(func() {
-												lgLeafGuide(c, p, lgLeafGuideX(fr.leaf.baseDepth, denGap), fr.leaf.last)
+							ui.Column(c.Key("inbox-rows")).Shrink(0).Padding(0, 0, sbNavSubGap, sbHeadInset()).Children(func() {
+								sbHeadRule(c, p, sbNavSubGap)
+								a.sb.rowUnder = true
+								defer func() { a.sb.rowUnder = false }()
+								for _, fr := range workFlat {
+									at := sbNestAt{line: fr.line, depth: fr.depth, gap: denGap}
+									switch fr.kind {
+									case lgFlatCmd:
+										a.lgCmdRow(c, p, fr.tree, leadNestIndent(fr.depth, denGap))
+									case lgFlatAgent:
+										a.lgAgentRow(c, p, fr.agent, at)
+									case lgFlatHerdr:
+										a.lgHerdrSessionRow(c, p, fr.session, at, fr.leaf)
+									default:
+										if t := a.sbThread(fr.rowIdx); t != nil {
+											if fr.isLeaf {
+												ui.Box(c.Key("lgw:" + t.ID)).Children(func() {
+													sbLeafGuide(c, p, at, fr.leaf, 0)
+													a.threadRow(c, p, t, false)
+												})
+											} else {
 												a.threadRow(c, p, t, false)
-											})
-										} else {
-											a.threadRow(c, p, t, false)
+											}
 										}
 									}
 								}
-							}
-						}
+							})
+						})
 					}
 				})
 				return
@@ -274,60 +330,62 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 					return
 				}
 				it := items[i]
-				if it.isGroup {
-					a.sbThreadGroupHeader(c, p, it.key, it.group, it.members, it.wsID)
-					return
-				}
-				if it.lgKind != lgFlatThread {
-					_, _, _, denGap := p1DenRow()
-					ind := leadNestIndent(it.lgDepth, denGap)
-					switch it.lgKind {
-					case lgFlatCmd:
-						a.lgCmdRow(c, p, it.lgTree, ind)
-					case lgFlatAgent:
-						a.lgAgentRow(c, p, it.lgAgent, ind)
-					case lgFlatHerdr:
-						ind = lgLeafIndent(it.lgLeafInfo.baseDepth, it.lgLeafInfo.sessDepth, denGap)
-						guideX := lgLeafGuideX(it.lgLeafInfo.baseDepth, denGap)
-						a.lgHerdrSessionRow(c, p, it.lgSess, ind, guideX, it.lgLeafInfo.last)
+				it.fold.row(a, c, it.key, func() {
+					if it.isGroup {
+						a.sbThreadGroupHeader(c, p, it.key, it.group, it.members, it.wsID)
+						return
 					}
-					return
-				}
-				t := a.sbThread(it.rowIdx)
-				if t == nil {
-					return
-				}
-				renderRow := func() {
-					a.sbmoSimpleRow(c, t.ID, a.sbGhostAt(it.rowIdx), collapsed, func() {
-						if !it.inGroup && !collapsed {
-							if leaf, ok := a.lgLeafOf(t.ID); ok {
-								_, _, _, denGap := p1DenRow()
-								lgLeafGuide(c, p, lgLeafGuideX(leaf.baseDepth, denGap), leaf.last)
+					if it.lgKind != lgFlatThread {
+						_, _, _, denGap := p1DenRow()
+						at := sbNestAt{line: it.line, depth: it.lgDepth, gap: denGap}
+						switch it.lgKind {
+						case lgFlatCmd:
+							a.lgCmdRow(c, p, it.lgTree, leadNestIndent(it.lgDepth, denGap))
+						case lgFlatAgent:
+							a.lgAgentRow(c, p, it.lgAgent, at)
+						case lgFlatHerdr:
+							a.lgHerdrSessionRow(c, p, it.lgSess, at, it.lgLeafInfo)
+						}
+						return
+					}
+					t := a.sbThread(it.rowIdx)
+					if t == nil {
+						return
+					}
+					renderRow := func() {
+						a.sbmoSimpleRow(c, t.ID, a.sbGhostAt(it.rowIdx), collapsed, func() {
+							if !it.inGroup && !collapsed {
+								if leaf, ok := a.lgLeafOf(t.ID); ok {
+									_, _, _, denGap := p1DenRow()
+									sbLeafGuide(c, p, sbNestAt{line: it.line, depth: it.lgDepth, gap: denGap}, leaf, 0)
+								}
 							}
-						}
-						if g := a.sbGhostAt(it.rowIdx); g != nil {
-							a.sbGhostRow(c, g, func() { a.threadRow(c, p, t, collapsed) })
-							return
-						}
-						a.threadRow(c, p, t, collapsed)
-					})
-				}
-				if it.inGroup {
-					wrap := ui.Column(c.Key("tg-row:"+t.ID)).Shrink(0).Padding(0, 0, 0, hdsKidIndent)
-					if grp := sbGroupOf(t); grp != nil {
-						a.sbGroupDropTarget(p, wrap, *grp)
+							if g := a.sbGhostAt(it.rowIdx); g != nil {
+								a.sbGhostRow(c, g, func() { a.threadRow(c, p, t, collapsed) })
+								return
+							}
+							a.threadRow(c, p, t, collapsed)
+						})
 					}
-					wrap.Children(func() {
-						above := float32(0)
-						if it.tgFirst {
-							above = 8
+					if it.inGroup {
+						wrap := ui.Column(c.Key("tg-row:"+t.ID)).Shrink(0).Padding(0, 0, 0, sbHeadKidIn())
+						if grp := sbGroupOf(t); grp != nil {
+							a.sbGroupDropTarget(p, wrap, *grp)
 						}
-						hdsKidLink(c, p, above, it.tgLast)
-						renderRow()
-					})
-					return
-				}
-				renderRow()
+						wrap.Children(func() {
+							above := float32(0)
+							if it.tgFirst {
+								above = 8
+							}
+							sbHeadKidLine(c, p, above, it.tgLast)
+							a.sb.rowUnder = !w3On()
+							renderRow()
+							a.sb.rowUnder = false
+						})
+						return
+					}
+					renderRow()
+				})
 				return
 			}
 			if i >= len(rows) {
@@ -402,7 +460,7 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 		}
 	}
 	denH, denPS, denPY, denGap := p1DenRow() // p1: ui.density (p1_density.go)
-	row := ui.ButtonBase(c.Key(id)).Radius(mgRowRadius).PaddingStart(denPS).PaddingEnd(4.8).Gap(denGap).AlignItems(ui.Center).Label(title).Margin(0, 0, float32(math.Round(float64(denH+3.25)))-denH, 0)
+	row := ui.ButtonBase(c.Key(id)).Radius(mgRowRadius).PaddingStart(denPS).PaddingEnd(sbRowBtnEnd).Gap(denGap).AlignItems(ui.Center).Label(title).Margin(0, 0, float32(math.Round(float64(denH+3.25)))-denH, 0)
 	if x.any() {
 		row.MinHeight(denH).PaddingY(denPY) // py-2 (5.2 under the UI density) h-auto: the row grows with its second lines
 		// The virtualizer measures the pb-1 wrapper by offsetHeight, a
@@ -412,11 +470,13 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 	} else {
 		row.Height(denH)
 	}
+	nested := 0 // the chats over it
 	if !collapsed {
 		if leaf, ok := a.lgLeafOf(id); ok {
 			row.MarginStart(lgLeafIndent(leaf.baseDepth, leaf.sessDepth, denGap)) // legion_nest.go
 		} else if d := a.leadNestDepth(id); d > 0 {
 			row.MarginStart(leadNestIndent(d, denGap)) // lead_nest.go
+			nested = d
 		}
 	}
 	if a.f6.sideReq == id { // F6 (ux19_focus.go)
@@ -441,11 +501,19 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 	case menuOpen || hovered:
 		row.Background(sbHoverFill(p))
 	}
+	if !renaming && !collapsed {
+		a.sbPairDropTarget(p, row, t) // sb_groups.go
+	}
 	fg := p.SidebarForeground
 	if active || sideActive {
 		fg = p.SidebarAccFg
 	}
 	fg = w3SideRow(c, row, active, fg) // w3_retro.go
+	// pageP is for what opens beside the row, on its own paper, and the lines.
+	pageP := p
+	if active && w3On() {
+		p = w3SelPalette(p, fg)
+	}
 	row.Transition(colorFade(rowDuration))
 	fg = fadeColor(row, fgKey{}, fg, rowDuration)
 	if collapsed {
@@ -454,15 +522,33 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 	}
 	delClicked, foldClicked, starClicked := false, false, false
 	row.Children(func() {
+		if nested > 0 {
+			h, mid := denH, denH/2
+			if x.any() {
+				h, mid = x.simpleRowH(), denPY+16.25/2
+			}
+			sbNestLines(c, pageP, a.leadHub().nest.line[id], nested, leadNestIndent(nested, denGap), denGap, float32(math.Round(float64(h+3.25)))-h, mid, w3SideEdge(active))
+		}
+		show := hovered || menuOpen || a.armedDelete == id || a.sb.sz.rowMenu == id // ThreadDeleteButton: group-hover only, renaming or not
 		titleLine := func() {
-			// lead_nest.go: a lead folds its threads
-			foldClicked = a.leadNestChevron(c, p, id, fg)
+			var arrow func()
+			kids := a.leadHub().nest.kids[id]
+			if kids > 0 { // lead_nest.go: a lead folds its threads
+				arrow = func() {
+					foldClicked = a.sbNestFold(c, id, kids, fg)
+				}
+			}
 
 			var marks []sbInk // the torch lights the row's icons with its title
 			var lit *sbLit
 			if t.IsFavorited {
 				var star sbInk
-				star, starClicked = a.sbStarMark(c, id, 13) // sb_marks.go: a click unfavourites
+				mark := func() { star, starClicked = a.sbStarMark(c, id, 13) } // sb_marks.go: a click unfavourites
+				if a.sb.rowUnder && !t.IsIncognito {
+					sbHeadMark(c, denGap, mark)
+				} else {
+					mark()
+				}
 				marks = append(marks, star)
 			}
 			if t.IsIncognito {
@@ -470,6 +556,9 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 			}
 			if renaming {
 				a.sbRenameInput(c, p, id, title, fg)
+				if arrow != nil {
+					arrow()
+				}
 			} else {
 				// MinWidth(0): the title gives way to the row's end. At its
 				// min-content width (its longest word) a narrow sidebar pushed
@@ -478,17 +567,25 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 				// Grow's 0, so a narrow row shortens the project tag before
 				// the title.
 				wt, fg := a.sbTitleFace(p, id, active || sideActive, a.threadUnread(id), fg)
-				tt := ui.Text(c, m1TitleText(c, id, title)).Grow(1).MinWidth(0).TextAlign(ui.Start).MaxLines(1).Ellipsis("…").
-					FontSize(mgText).LineHeight(lhSm).FontWeight(wt).TextColor(fg)
+				var tt ui.Element
+				box := sbFoldAfter(c, func() ui.Element {
+					tt = ui.Text(c, m1TitleText(c, id, title)).TextAlign(ui.Start).MaxLines(1).Ellipsis("…").
+						FontSize(mgText).LineHeight(lhSm).FontWeight(wt).TextColor(fg)
+					return tt
+				}, arrow)
 				if w, _ := c.MeasureText(0, ui.Span{Text: title, Size: mgText, Weight: wt}); w > 0 {
-					tt.Basis(w)
+					if arrow != nil {
+						w += sbFoldGap + sbNestW(c, !a.leadFolded(id), kids)
+					}
+					box.Basis(w)
 				}
-				m1TitleDecorate(c, p, tt, id, title, false, false)                      // m1_title.go: thinking shimmer, typewriter caret
-				lit = a.sbLamp(c, p, row, tt, id, fg, active || sideActive || menuOpen) // sidebar_lamp.go
+				sbFoldRoom(box, arrow, a.sbRowActsW(t), a.sbRowEndW(t, jump, show, hovered)) // lead_nest.go
+				m1TitleDecorate(c, p, tt, id, title, false, false)                           // m1_title.go: thinking shimmer, typewriter caret
+				lit = a.sbLamp(c, p, row, tt, id, fg, active || sideActive || menuOpen)      // sidebar_lamp.go
 				lit.lightAll(marks...)
 				a.gwcRedact(tt, fg, gwcBar)
 				if !menuOpen && !(a.sb.sz.rowOpen && a.sb.sz.rowMenu == id) { // a menu over the row: no card beside it
-					a.ux29Card(c, p, row, t, title) // ux29_hovercard.go: T3Code's ThreadHoverCard
+					a.ux29Card(c, pageP, row, t, title) // ux29_hovercard.go: T3Code's ThreadHoverCard
 				}
 				a.sbProjectTag(c, p, t) // sidebar_projname.go
 			}
@@ -500,14 +597,9 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 			}
 			lit.lightAll(a.sbDraftPen(c, p, id, 12))
 		}
-		show := hovered || menuOpen || a.armedDelete == id || a.sb.sz.rowMenu == id // ThreadDeleteButton: group-hover only, renaming or not
-		split := !a.sbBusy(id) && a.sbInSplit(id)
-		end := jump > 0 || show && !split || a.sbBusy(id) || a.threadUnread(id) && !(split && hovered)
+		var col ui.Element
 		if x.any() {
-			col := ui.Column(c).Grow(1).MinWidth(0)
-			if !end {
-				col.PaddingEnd(17.95) // px-3 + pr-4 from the edge
-			}
+			col = ui.Column(c).Grow(1).MinWidth(0)
 			col.Children(func() {
 				ui.Row(c).Gap(4.875).AlignItems(ui.Center).Children(titleLine)
 				a.sbPartnerLine(c, p, id, x, 13)
@@ -515,6 +607,15 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 			})
 		} else {
 			titleLine()
+		}
+		split := !a.sbBusy(id) && a.sbInSplit(id)
+		end := jump > 0 || show && !split || a.sbBusy(id) || a.threadUnread(id) && !(split && hovered)
+		switch {
+		case end:
+		case x.any():
+			col.PaddingEnd(sbHeadEnd - sbRowBtnEnd)
+		default:
+			row.PaddingEnd(sbHeadEnd)
 		}
 		switch {
 		case jump > 0:
@@ -525,19 +626,19 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 			// button: the row just clicked open sits under the pointer, so
 			// the hover buttons hid the open thread's spinner until another
 			// row was clicked (tangcuyu, Linux, Simple sidebar).
-			p3ClockSpinner(c).FontSize(textXs).LineHeight(lhXs).MarginEnd(4.95)
+			p3ClockSpinner(c).FontSize(textXs).LineHeight(lhXs).MarginEnd(sbHeadEnd - sbRowBtnEnd)
 		case show && !split:
 			// The armed "Click again to confirm" holds the row's end alone:
 			// beside Snooze and Archive it ran past the row's end at the
 			// narrowest sidebar, where the list cut it off.
 			armed := a.armedDelete == id && c.Now().Sub(a.armedAt) < 3*time.Second && a.sb.sz.rowMenu != id
 			if !armed {
-				a.ux28RowButton(c, p, t)                // ux28_snooze.go: the hover Snooze clock
+				a.ux28RowButton(c, p, pageP, t)         // ux28_snooze.go: the hover Snooze clock
 				delClicked = a.sbArchiveButton(c, p, t) // ux38_archive.go
 			}
 			delClicked = a.deleteButton(c, p, id) || delClicked
 		case a.threadUnread(id) && !(split && hovered):
-			ui.Box(c).Size(6, 6).Radius(3).Background(a.ux26DotColor(p, id)).MarginEnd(4.95).Tooltip(a.ux26DotTip(id))
+			ui.Box(c).Size(6, 6).Radius(3).Background(a.ux26DotColor(p, id)).MarginEnd(sbHeadEnd - sbRowBtnEnd).Tooltip(a.ux26DotTip(id))
 		}
 		if split {
 			_, delClicked = a.sbUngroupButton(c, p, id, hovered, 14)
@@ -595,6 +696,44 @@ func (a *App) sbCommitRename(id, title string) {
 		a.sbTouch()
 	}
 	a.sbUpdateThread(id, map[string]any{"title": s, "skipUpdatedAt": true})
+}
+
+// sbDeleteW is how wide deleteButton is, until a click asks for the second.
+const sbDeleteW = 14 + 2*3.25
+
+// sbRowActsW is the room Snooze, Archive and Delete take at the end of a row
+// of the plain list, from the title to the row's edge.
+func (a *App) sbRowActsW(t *api.Thread) float32 {
+	_, _, _, denGap := p1DenRow()
+	if a.sbInSplit(t.ID) { // its one button lies over the row's end
+		return denGap + 6 + sbHeadEnd
+	}
+	var n float32
+	if !sbIsCron(t) {
+		n++
+	}
+	if a.ux38CanArchive(t) || a.sbBusy(t.ID) { // at work it has none, and ends where it will
+		n++
+	}
+	return n*(denGap+22) + denGap + sbDeleteW + sbRowBtnEnd
+}
+
+// sbRowEndW is the same room as the row stands now: what threadRow puts
+// there.
+func (a *App) sbRowEndW(t *api.Thread, jump int, show, hovered bool) float32 {
+	_, _, _, denGap := p1DenRow()
+	split := !a.sbBusy(t.ID) && a.sbInSplit(t.ID)
+	switch {
+	case jump > 0:
+		return denGap + 30 + sbHeadEnd
+	case a.sbBusy(t.ID):
+		return denGap + 12 + sbHeadEnd
+	case show && !split:
+		return a.sbRowActsW(t)
+	case a.threadUnread(t.ID) && !(split && hovered):
+		return denGap + 6 + sbHeadEnd
+	}
+	return sbHeadEnd
 }
 
 // deleteButton is ThreadDeleteButton: the first click arms it into a red
@@ -701,7 +840,7 @@ func (a *App) selectBar(c *ui.Context, p *theme.Palette, vis []int) {
 func (a *App) sbSelectRow(c *ui.Context, p *theme.Palette, t *api.Thread) {
 	id := t.ID
 	on := a.selected[id]
-	row := ui.ButtonBase(c.Key("sel"+id)).Radius(radiusMd).PaddingX(9.75).Gap(4.875).AlignItems(ui.Center).Label(sbTitle(t)).Margin(0, 0, 3.7, 0)
+	row := ui.ButtonBase(c.Key("sel"+id)).Radius(radiusMd).PaddingX(sbHeadEnd).Gap(4.875).AlignItems(ui.Center).Label(sbTitle(t)).Margin(0, 0, 3.7, 0)
 	x := a.sbExtraOf(id)
 	x.partner = "" // the selection row shows only the waiting lines
 	if x.any() {

@@ -129,8 +129,7 @@ func TestBotEditorKeepsWhatWasSavedOverASlowLine(t *testing.T) {
 	st.editBudget = "2.50"
 	st.soulDraft = "# Half written"
 	sh.frames(2)
-	sh.click(t, "Save profile")
-	sh.until(t, "the save", func() bool { return !st.busy && st.msg != "" })
+	sh.until(t, "the save", func() bool { return !st.saves.sending && !st.savedAt.IsZero() })
 	sh.frames(20)
 	check := func(when string) {
 		t.Helper()
@@ -161,7 +160,7 @@ func TestBotEditorSaveOutlivesAnOlderList(t *testing.T) {
 	st.editName = "Scribe"
 	sh.a.botsSaveProfile(st, "writer")
 	st.editDesc = "typed meanwhile"
-	sh.until(t, "the save", func() bool { return !st.busy })
+	sh.until(t, "the save", func() bool { return !st.saves.sending })
 	s.hold(false)
 	sh.until(t, "the list", func() bool { return !sh.a.bots.loading && !sh.a.bots.dirty })
 	sh.frames(20)
@@ -178,9 +177,12 @@ func TestBotEditorSaveOutlivesAnOlderList(t *testing.T) {
 func TestNewBotIsEditedOverASlowLine(t *testing.T) {
 	s, sh, st := newSlowBots(t)
 	s.hold(true)
-	st.newName = "Painter"
-	sh.a.botsCreateCustom(st)
-	sh.until(t, "the new bot", func() bool { return !st.busy })
+	sh.a.botsShow(st, "", "")
+	st.create.begin("")
+	st.create.name = "Painter"
+	sh.frames(20)
+	sh.click(t, "Create bot")
+	sh.until(t, "the new bot", func() bool { return !st.create.open })
 	sh.frames(20)
 	if st.selectedBotID != "new" || st.editName != "Painter" {
 		t.Fatalf("editing %q %q", st.selectedBotID, st.editName)
@@ -219,7 +221,7 @@ func TestBotMemoryThatDidNotLoadIsNotAnEmptyOne(t *testing.T) {
 	s.mu.Lock()
 	s.noMem = true
 	s.mu.Unlock()
-	st.mem = nil
+	st.tab, st.mem = "memory", nil
 	sh.until(t, "the answer", func() bool { return st.mem != nil && st.mem.err != "" })
 	sh.frames(20)
 	if st.mem.loaded || sh.tt.HasText("Save MEMORY.md") {

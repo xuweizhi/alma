@@ -12,6 +12,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/yetone/alma/desktop-native/internal/api"
+	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/ledger"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
@@ -67,9 +69,10 @@ type threadState struct {
 	gaveUp            bool // the watchdog stopped: say so, with Retry
 	err               string
 	lastError         string
-	lastErrKey        string // the provider whose key the last error refused (a1_main.go)
-	errDetailOpen     bool   // progressive disclosure for raw error payloads (a1_main.go)
-	unseenBelow       int    // information scent: new messages arrived while scrolled away from bottom
+	lastErrKey        string      // the provider whose key the last error refused (a1_main.go)
+	redo              *threadRedo // the retry or edit under way (y2_retry.go)
+	errDetailOpen     bool        // progressive disclosure for raw error payloads (a1_main.go)
+	unseenBelow       int         // information scent: new messages arrived while scrolled away from bottom
 	lastStreamAt      time.Time
 	lastLivenessProbe time.Time
 	list              ui.ListState
@@ -85,7 +88,8 @@ type App struct {
 	qh         quitHold     // ux14_quithold.go
 	msgPass    msgPass      // msg_pass.go
 	client     *api.Client
-	swarmBell  hdcBell // hdc_swarm.go: rung on swarm_changed
+	swarmBell  hdcBell    // hdc_swarm.go: rung on swarm_changed
+	outThere   outThereSt // out_there.go
 	socket     *api.Socket
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -100,6 +104,7 @@ type App struct {
 	plp        plpState                    // plugin panels (plp_panel.go)
 	rcb        rcBrowseState               // its folder browser (rc_browse.go)
 	n3a        n3aState                    // replies, reactions, herdr chat cards (n3a_state.go)
+	replacing  map[string]string           // the reply each running turn replaces, as the server says (y2_retry.go)
 	y2         y2State                     // typing indicator: compaction result, analysis stages (y2_origin.go)
 	retryLast  retryTurnState              // the turn F5 ran last (retry_key.go)
 	y2Retries  map[string]*y2UpstreamRetry // per-thread live upstream retry status (y2_upstream_retry.go)
@@ -108,7 +113,6 @@ type App struct {
 	memNote memNotice // why memory found nothing (memory_notice.go)
 
 	memExtract *api.MemoryExtraction // why nothing was extracted (memory_notice.go)
-
 
 	backendErr string
 	bkOverdue  atomic.Bool // the backend's deadline passed (bk_wait.go)
@@ -153,6 +157,8 @@ type App struct {
 	crew cvCrewState // agent crew pill + panel (chatview_crew.go)
 
 	trash trashState // Recently Deleted (trash.go)
+
+	ibx ibxState // the inbox (ibx_state.go)
 
 	relayIn relaySignInState // the relay sign-in ran out (relay_signin.go)
 
@@ -283,6 +289,7 @@ type App struct {
 	msgUI            msgUIState
 	msgPend          *msgPendState
 	copiedAt         map[string]time.Time
+	codeScale        float32 // of the code block being drawn in a chat: msg_textsize.go
 
 	toolModel              string
 	toolModelKnown         bool
@@ -457,6 +464,7 @@ func (a *App) Connect(base string) {
 	sock.OnConnect = func() {
 		a.update(func() {
 			a.connected = true
+			a.msgPicsReconnected() // msg_pic_again.go
 			a.refreshAll()
 			a.openPathFlush()
 			a.rcRoot().updRestoreStep()
@@ -510,6 +518,7 @@ func nowMs() int64 { return nowMsFn() }
 func (a *App) refreshAll() {
 	a.fetchThreads()
 	a.botsRefresh()
+	a.ibxConnected()
 	a.sb.pers.stale = true // and which is Alma's (sidebar_personal.go)
 	for id, ts := range a.states {
 		ts.readTries = 0
@@ -554,7 +563,7 @@ func (a *App) fetchThreads() {
 				return
 			}
 			if err != nil {
-				a.showError("Couldn't load chats: " + err.Error())
+				a.showError(i18n.T("errors.loadChats", "Couldn't load chats: {{error}}", "error", err.Error()))
 				return
 			}
 			live := ts[:0:0]
@@ -581,11 +590,30 @@ func (a *App) fetchThreads() {
 	}()
 }
 
-func (a *App) loadModels(c *api.Client) {
+func (a *App) loadModels(c *api.Client) { a.loadModelsTry(c, 1) }
+
+// loadModelsTry is the nth read of the model list. One that failed is read
+// again, later each time, until it answers or another read starts: given up
+// on, the app had no model to offer until it was started again.
+func (a *App) loadModelsTry(c *api.Client, n int) {
 	seq := a.modelsFetchSeq.Add(1)
 	ms, err := c.Models(a.ctx)
 	if err != nil {
 		log.Printf("models: %v", err)
+		var refused *api.Error
+		if errors.As(err, &refused) && refused.Status < 500 {
+			return // it answered: asking again gets the same
+		}
+		time.AfterFunc(modelsRetryWait(n, false), func() {
+			if a.ctx != nil && a.ctx.Err() != nil {
+				return
+			}
+			a.onUI(func() {
+				if a.modelsFetchSeq.Load() == seq && (a.client == nil || a.client == c) {
+					go a.loadModelsTry(c, n+1)
+				}
+			})
+		})
 		return
 	}
 	a.update(func() {
@@ -682,6 +710,7 @@ func (a *App) loadSettingsRun(c *api.Client, seq uint64, reqCtx context.Context,
 		a.a2OnSettings(tree) // a2_update.go: auto-download turned on
 		a.c3LoginSync(false) // c3_login.go: the login item, read back from the OS
 		a.sbApplySettings(tree)
+		a.persLaunchStep()   // pers_topic.go
 		a.cmpPublishEffort() // rc_effort.go: a remote chat starts at this computer's level
 		a.sidebarMode = uiS.SidebarMode
 		if a.sidebarMode == "smart" {
@@ -707,6 +736,9 @@ func (a *App) loadSettingsRun(c *api.Client, seq uint64, reqCtx context.Context,
 // lives in this computer's settings and rcSync copies it from the parent
 // every frame, so the parent switches it.
 func (a *App) setSidebarMode(mode string) {
+	if a.rcAllShown() {
+		a.rcShowHost(a.rcHostID()) // rc_allhosts.go: All computers has one layout
+	}
 	a.sidebarMode = mode
 	if mode == "smart" {
 		a.sb.smart.autoTriggered = false
@@ -745,8 +777,13 @@ func (a *App) state(id string) *threadState {
 		ts.list.FollowAnimation = &ui.Smooth
 		ts.list.FollowFrameRate = sfStreamFPS
 		ts.list.Estimate = cvRowEstimate
+		// Stamped before the eviction: with no time of use yet, the state being
+		// made was the oldest of all. Past maxLiveThreads a chat just created
+		// (not a.current until its caller says so) lost its state here, and the
+		// pane waited on a chat nobody was reading (postmortem 880).
+		ts.usedAt = nowMs()
 		a.states[id] = ts
-		a.evictStates()
+		a.evictStates(id)
 	}
 	ts.usedAt = nowMs()
 	return ts
@@ -788,13 +825,15 @@ func (ts *threadState) nextFetchStamp() int64 {
 	return stamp
 }
 
-func (a *App) evictStates() {
+// evictStates lets go of the live threads used longest ago, past
+// maxLiveThreads, and never of keep: the one its caller is about to use.
+func (a *App) evictStates(keep string) {
 	if len(a.states) <= maxLiveThreads {
 		return
 	}
 	var ids []string
 	for id := range a.states {
-		if id != a.current && !a.generating[id] {
+		if id != a.current && id != keep && !a.generating[id] {
 			ids = append(ids, id)
 		}
 	}
@@ -877,11 +916,10 @@ func (a *App) fetchThreadThen(id string, then func()) {
 			}
 			ts.readTries = 0
 			ts.err, ts.gaveUp, ts.slow = "", false, false
-			stitched := a.ltStitch(ts, snap)
 			if elapsed > threadLoadSlowLog {
 				log.Printf("[thread-load] slow thread=%s elapsedMs=%d msgs=%d hasMore=%v", id, elapsed.Milliseconds(), len(snap.Messages), ts.lt.earlier > 0)
 			}
-			a.applySnapshot(ts, stitched, requestedAt)
+			a.applySnapshot(ts, snap, requestedAt)
 		})
 	}()
 }
@@ -923,6 +961,7 @@ func (a *App) applySnapshot(ts *threadState, snap *api.ThreadWithMessages, reque
 	genuine := ledger.IsGenuineEntryFetch(snap.ID, ts.id, &requestedAt, ts.entryFence, ts.lastApplied)
 	switch ledger.DecideSnapshotApplication(genuine, ts.data != nil, false) {
 	case ledger.Reconcile:
+		snap = a.ltStitch(ts, snap)
 		snapByID := make(map[string]api.Message, len(snap.Messages))
 		for i := range snap.Messages {
 			snapByID[snap.Messages[i].ID] = snap.Messages[i]
@@ -943,15 +982,15 @@ func (a *App) applySnapshot(ts *threadState, snap *api.ThreadWithMessages, reque
 				if hasRaw {
 					rawEpoch, rawSeq, rawHasSeq = api.MessageStreamWatermark(&raw)
 				}
-				hasWatermark := rawEpoch != "" || (rawHasSeq && rawSeq >= 0)
+				hasWatermark := rawEpoch != "" || (rawHasSeq && rawSeq > 0)
 				lt, hasLive := ts.ledger.LiveWriteTime(m.ID)
 				snapCurrent := !hasLive || lt <= requestedAt
 				src := m
-				if hasRaw && (hadGap || hasWatermark) {
+				if hasRaw && (hasWatermark || (hadGap && snapCurrent)) {
 					src = raw
 				}
 				beforeStale := acc.StaleSnapshots
-				acc.ReconcileSnapshot(src, hadGap || hasWatermark || snapCurrent)
+				acc.ReconcileSnapshot(src, hasWatermark || snapCurrent)
 				if delta := acc.StaleSnapshots - beforeStale; delta > 0 {
 					streamDiagCounters.staleSnapshots.Add(delta)
 				}
@@ -998,8 +1037,30 @@ func (a *App) applySnapshot(ts *threadState, snap *api.ThreadWithMessages, reque
 		ra := requestedAt
 		ts.lastApplied = &ra
 		ts.blockRetries = 0
+		// Heal zombie a.generating states (e.g. optimistic send rejected before
+		// thread_generating:false, or missed turn-end event): when an
+		// authoritative fetch requested after the last live stream activity
+		// reports IsGenerating == false and no optimistic user bubble awaits echo,
+		// clear the stuck flag.
+		if a.generating[ts.id] && !snap.IsGenerating && (ts.lastStreamAt.IsZero() || ts.lastStreamAt.UnixMilli() <= requestedAt) {
+			hasPendingOpt := false
+			for i := range next.Messages {
+				if ledger.IsOptimistic(next.Messages[i].ID) {
+					hasPendingOpt = true
+					break
+				}
+			}
+			if !hasPendingOpt {
+				delete(a.generating, ts.id)
+				delete(ux50Since, ts.id)
+				a.sb.gtdRev++
+				a.finalizeThreadAccs(ts, false)
+			}
+		}
+		a.mergeThreadMeta(snap.Thread)
 	case ledger.CacheMetadata:
 		a.setMessages(ts, ts.ledger.ApplyCacheMetadata(ts.data, snap), "metadata")
+		a.mergeThreadMeta(snap.Thread)
 	case ledger.Block:
 		var lastApp int64 = -1
 		if ts.lastApplied != nil {
@@ -1012,7 +1073,6 @@ func (a *App) applySnapshot(ts *threadState, snap *api.ThreadWithMessages, reque
 			a.fetchThread(ts.id)
 		}
 	}
-	a.mergeThreadMeta(snap.Thread)
 }
 
 // setMessages is the only place a thread's list changes. next must come

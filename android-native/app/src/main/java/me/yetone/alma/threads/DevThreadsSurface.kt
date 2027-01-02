@@ -1,6 +1,7 @@
 // ALMA_DEV_SCREEN=threads: the chat list of a made-up computer with bots, a
 // room, two projects and chats of the last days in every state, for looking
-// at the page. ALMA_DEV_LAYOUT picks its layout.
+// at the page. ALMA_DEV_LAYOUT picks its layout; ALMA_DEV_THREADS_BOTS=apply
+// has two bots applying.
 
 package me.yetone.alma.threads
 
@@ -13,6 +14,7 @@ import me.yetone.alma.chat.ComposerDrafts
 import me.yetone.alma.chat.Workspace
 import me.yetone.alma.networking.PendingApproval
 import me.yetone.alma.personal.DevBotBackend
+import me.yetone.alma.support.DevFlags
 import me.yetone.alma.support.JsonValue
 import java.time.Instant
 
@@ -20,17 +22,20 @@ import java.time.Instant
 internal fun DevThreadsSurface(app: AppModel) {
     remember {
         val now = Instant.now()
-        fun chat(id: String, title: String, minutes: Long, project: String? = null, status: String? = null, generating: Boolean = false) =
+        fun chat(id: String, title: String, minutes: Long, project: String? = null, status: String? = null, generating: Boolean = false, bot: String? = null) =
             ChatThread.from(JsonValue.of(
                 "id" to id, "title" to title, "workspaceId" to project, "isGenerating" to generating,
                 "createdAt" to now.minusSeconds(minutes * 60 + 600).toString(),
                 "updatedAt" to now.minusSeconds(minutes * 60).toString(),
-                "metadata" to JsonValue.of("gtdStatus" to status),
+                "metadata" to JsonValue.of("gtdStatus" to status, "botDm" to bot?.let { mapOf("botId" to it, "slug" to it) }),
             ))
         val day = 24 * 60L
         app.devSeedThreads(
             listOfNotNull(
                 chat("t-writer", "Writer", 4), chat("r1", "Release room", 9), chat("t-pm", "Product manager", 40),
+                // Two topics open with Designer: in its menus, not in the list.
+                chat("t-designer", "Designer", 50, bot = "designer"),
+                chat("topic1", "Icon for the spring release", 3, bot = "designer"), chat("topic2", "Colours of the charts", 23, bot = "designer"),
                 chat("c1", "Fix the archive on CI", 2, "w1", generating = true),
                 chat("c2", "Weekend trip to Hakone", 30),
                 chat("c3", "Settings redesign review", 160, "w1"),
@@ -57,6 +62,7 @@ internal fun DevThreadsSurface(app: AppModel) {
         val colors = mapOf("designer" to "#8b5cf6", "pm" to "#f59e0b", "tester" to "#0ea5a4")
         fun member(id: String, name: String) = mapOf("botId" to id, "slug" to id, "name" to name, "color" to colors[id])
         app.devUseBackend(DevBotBackend(
+            applying = DevFlags.env("ALMA_DEV_THREADS_BOTS") == "apply",
             rooms = listOf(mapOf(
                 "threadId" to "r1", "title" to "Release room", "mode" to "group",
                 "members" to listOf(member("designer", "Designer"), member("pm", "Product manager")),

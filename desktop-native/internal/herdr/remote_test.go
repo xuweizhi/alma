@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -729,6 +730,64 @@ func TestRemoteProxyPaths(t *testing.T) {
 	for in, want := range map[int]int{1000: 1000, 1001: 1001, 1006: 4000, 1005: 4000, 1011: 1011, 1015: 4000, 3000: 3000, 4999: 4999, 5000: 4000} {
 		if got := rmtForwardable(in); got != want {
 			t.Errorf("code %d → %d", in, got)
+		}
+	}
+}
+
+// What a page gets reads one file of the other computer and nothing else:
+// no token in it, no other path, no writing, no socket.
+func TestRemotePageURL(t *testing.T) {
+	rmtShorten(t)
+	relay := newRmtFake(t, strings.Repeat("p", 43))
+	const id = "00112233aabbccdd"
+	m := rmtHostsFor(t, relay, id, false, nil)
+	token, _, _, _ := m.Info()
+	if u := "http://127.0.0.1:1" + ChatPrefix + token + "/" + id + "/api/herdr/info"; m.PageURL(u) != u {
+		t.Error("an address of no proxy of ours was changed")
+	}
+	base := m.Base()
+	whole := base + ChatPrefix + token + "/" + id
+	page := m.PageURL(whole + "/api/herdr/echo?path=" + url.QueryEscape("/Users/me/a b/图 1.png"))
+	if strings.Contains(page, token) || !strings.HasPrefix(page, base+PagePrefix) || page != m.PageURL(whole+"/api/herdr/echo?path="+url.QueryEscape("/Users/me/a b/图 1.png")) {
+		t.Fatalf("page address %s", page)
+	}
+	ask := func(method, u string) (int, string, http.Header) {
+		t.Helper()
+		req, _ := http.NewRequest(method, u, nil)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b), res.Header
+	}
+	if code, _, h := ask("GET", page); code != 201 || h.Get("X-Path") != "/api/herdr/echo?path=%2FUsers%2Fme%2Fa+b%2F%E5%9B%BE+1.png" {
+		t.Fatalf("the file: %d %v", code, h)
+	}
+	if code, _, _ := ask("HEAD", page); code != 201 {
+		t.Errorf("HEAD %d", code)
+	}
+	mac, _, _ := strings.Cut(strings.TrimPrefix(page, base+PagePrefix), "/")
+	for what, q := range map[string][2]string{
+		"a write":                  {"POST", page},
+		"a delete":                 {"DELETE", page},
+		"another file":             {"GET", strings.Replace(page, "1.png", "2.png", 1)},
+		"another route":            {"GET", base + PagePrefix + mac + "/" + id + "/api/herdr/info"},
+		"its mac as the token":     {"GET", base + ChatPrefix + mac + "/" + id + "/api/herdr/info"},
+		"the token as its mac":     {"GET", base + PagePrefix + token + "/" + id + "/api/herdr/info"},
+		"no mac":                   {"GET", base + PagePrefix + id + "/api/herdr/info"},
+		"on to a third computer":   {"GET", m.PageURL(whole + "/api/alma-remote/x/0123456789abcdef/api/threads")},
+		"a path that climbs":       {"GET", m.PageURL(whole + "/api/herdr/%2e%2e/threads")},
+		"what is not that's API's": {"GET", m.PageURL(whole + "/index.html")},
+	} {
+		if code, b, _ := ask(q[0], q[1]); code != 404 || !strings.Contains(b, `"not_found"`) {
+			t.Errorf("%s: %d %s", what, code, b)
+		}
+	}
+	if c, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(m.PageURL(whole+"/ws/herdr"), "http"), nil); err == nil {
+		if _, _, err = c.Read(context.Background()); websocket.CloseStatus(err) != 4404 {
+			t.Errorf("a socket: %v", err)
 		}
 	}
 }

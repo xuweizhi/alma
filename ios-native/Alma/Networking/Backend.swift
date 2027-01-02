@@ -158,7 +158,12 @@ final class DirectBackend: Backend, @unchecked Sendable {
         defer { leave() }
         let task = session.webSocketTask(with: URL(string: comps.url!.absoluteString + path)!)
         task.maximumMessageSize = 64 * 1024 * 1024
+        // A socket that is only being dialed isn't a link: handed out at
+        // once, a phone without a network read as connected.
+        let opening = SocketOpening()
+        task.delegate = opening
         task.resume()
+        try await opening.opened(task, within: Self.dialTimeout)
         return DirectSocket(task: task)
     }
 
@@ -176,6 +181,8 @@ final class DirectBackend: Backend, @unchecked Sendable {
         }
     }
 
+    private static let dialTimeout: Duration = .seconds(10)
+
     private func enter() throws {
         try gate.withLock {
             if closed { throw URLError(.cancelled) }
@@ -189,6 +196,52 @@ final class DirectBackend: Backend, @unchecked Sendable {
             return closed && inFlight == 0
         }
         if last { session.invalidateAndCancel() }
+    }
+}
+
+/// Hears when a WebSocket task's handshake is through, or that it never will be.
+private final class SocketOpening: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: Result<Void, any Error>?
+    private var waiter: CheckedContinuation<Void, any Error>?
+
+    func opened(_ task: URLSessionWebSocketTask, within limit: Duration) async throws {
+        let watchdog = Task { [weak self] in
+            try await Task.sleep(for: limit)
+            self?.settle(.failure(URLError(.timedOut)))
+            task.cancel()
+        }
+        defer { watchdog.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { c in
+                lock.lock()
+                let known = outcome
+                if known == nil { waiter = c }
+                lock.unlock()
+                if let known { c.resume(with: known) }
+            }
+        } onCancel: {
+            settle(.failure(CancellationError()))
+            task.cancel()
+        }
+    }
+
+    private func settle(_ r: Result<Void, any Error>) {
+        lock.lock()
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = r
+        let c = waiter
+        waiter = nil
+        lock.unlock()
+        c?.resume(with: r)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        settle(.success(()))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        settle(.failure(error ?? URLError(.networkConnectionLost)))
     }
 }
 

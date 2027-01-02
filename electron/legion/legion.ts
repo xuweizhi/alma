@@ -14,6 +14,7 @@ import {
     AGENTS,
     applyOutcome,
     CALLSIGN_RE,
+    carried,
     churnByDir,
     commanderBrief,
     DEFAULT_ORDERS,
@@ -83,6 +84,7 @@ import {
     type Service,
 } from './battle';
 import { noSquadHere, squadAt } from './place';
+import { loginShell } from '../user-shell';
 
 export class LegionError extends Error {
     constructor(
@@ -1754,7 +1756,7 @@ export class LegionService {
                 out = (out + d.toString()).slice(-TAIL * 2);
             };
             const isWin = process.platform === 'win32';
-            const child = spawnProc(isWin ? 'cmd.exe' : process.env.SHELL || '/bin/sh', isWin ? ['/d', '/s', '/c', o.cmd] : ['-lc', o.cmd], {
+            const child = spawnProc(isWin ? 'cmd.exe' : loginShell(), isWin ? ['/d', '/s', '/c', o.cmd] : ['-lc', o.cmd], {
                 cwd: dir,
                 env: { ...process.env, CI: '1' },
                 stdio: ['ignore', 'pipe', 'pipe'],
@@ -1845,15 +1847,4 @@ function memberState(s: string): MemberState {
     return (['starting', 'working', 'needs_you', 'done', 'idle', 'error', 'stopped', 'missing'] as const).includes(s as never) ? (s as MemberState) : 'working';
 }
 
-/** What a unit carries into a thread it is started in: notes, abilities, lessons, skills. */
-export function carried(u: Unit): string {
-    const lines = [
-        ...u.notes,
-        ...(u.abilities ?? []).map(a => a.text),
-        ...(u.lessons ?? []).slice(-3).map(l => `Last time: ${l.text}`),
-    ];
-    const out: string[] = [];
-    if (lines.length) out.push(`You are ${titleCase(u.callsign)}. You carry:\n${lines.map(l => `- ${l}`).join('\n')}`);
-    if (u.skills?.length) out.push(`Use these skills: ${u.skills.join(', ')}.`);
-    return out.join('\n\n');
-}
+export { carried } from './core';

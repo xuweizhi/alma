@@ -45,6 +45,7 @@ func init() {
 		"chat.autoSuggestions.enabled":        true,
 		"chat.showNewChatSuggestions":         true,
 		"chat.incognitoByDefault":             false,
+		sideChatRunPath:                       false,
 		"chat.followUpBehavior":               "queue",
 		"chat.agentFollowUpBehavior":          "agent",
 		"tools.hashlineEdit":                  false,
@@ -152,6 +153,11 @@ func (a *App) settingsChat(c *ui.Context, p *theme.Palette) {
 				T("settings.chat.incognitoByDefault", "Start new chats in incognito"), "", false, nil)
 			chatSwitch(c, p, s, "settings-chat-open-links", "chat.openLinksInApp", T("settings.chat.openLinksInApp", "Open links in the built-in browser"),
 				T("settings.chatShort.openLinks", "Cmd/Ctrl+click still opens the system browser"), false, nil)
+			// copy_on_select.go
+			chatSwitch(c, p, s, "settings-chat-copy-on-select", "chat.copyOnSelect", T("settings.chat.copyOnSelect", "Copy text as you select it"),
+				T("settings.chatShort.copyOnSelect", "In chats and terminals, letting go of the mouse copies the selection"), false, nil)
+			chatSwitch(c, p, s, "settings-chat-click-code", "chat.clickCodeToCopy", T("settings.chat.clickCodeToCopy", "Click inline code to copy it"),
+				T("settings.chatShort.clickCodeToCopy", "Cmd/Ctrl+click opens the file or link instead"), false, nil)
 			chatSelectRow(c, p, s, "chat.followUpBehavior", "settings.chat.followUpBehavior", "queue", "steer")
 		})
 		a.chatLiveTranslate(c.Key("live-translate"), p) // lt_settings.go
@@ -334,6 +340,10 @@ func (a *App) chatAdvanced(c *ui.Context, p *theme.Palette) {
 				}
 			})
 		}}))
+	if sidebarAlmaCardOn(s.get("chat.sidebarAlmaCard"), s.get("chat.companionEnabled")) {
+		chatSwitch(c, p, s, "settings-chat-alma-steady", sbMascotSteadyPath,
+			T("settings.chat.sidebarAlmaSteady", "Keep her avatar the same size when her chat opens"), "", false, nil)
+	}
 	// bp_pip_level.go: follows computerUsePipEnabled when unset, so turning
 	// off Picture-in-picture disables browser auto-PiP consistently (Discord: cheng).
 	a2Mark(c, p, "settings-chat-browser-pip", sRowOf(c.Key("chat.browserAutoPip"), p, sRowSpec{

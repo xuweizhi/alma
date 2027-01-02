@@ -239,11 +239,15 @@ type cvMetaLook struct {
 	fs, lh  float32
 	icon    float32
 	iconTop float32 // the icon's nudge down to the words' line
+	// over and under are the words' margins that set them on the icons'
+	// line in the strip (tbWordsNudge).
+	over, under float32
 }
 
-func (a *App) cvMetaLook() cvMetaLook {
+func (a *App) cvMetaLook(c *ui.Context) cvMetaLook {
 	if a.tbStripOn() {
-		return cvMetaLook{strip: true, fs: textSm, lh: cvCrumbFs * cvCrumbLH / textSm, icon: tbToolIcon}
+		top, bottom := a.tbWordsNudge(c, textSm)
+		return cvMetaLook{strip: true, fs: textSm, lh: cvCrumbFs * cvCrumbLH / textSm, icon: tbToolIcon, over: top, under: bottom}
 	}
 	return cvMetaLook{fs: textXs, lh: lhXs, icon: 10, iconTop: 1.5}
 }
@@ -297,17 +301,23 @@ func cvMetaCountText(n int) string {
 	return i18n.Counted(strconv.Itoa(n), unit)
 }
 
-// cvMetaCountPad is the room between the marks and the count in the title
-// strip, as wide as a dot's.
-const cvMetaCountPad = 3
+const (
+	// cvMetaCountPad is the room between the marks and the count in the
+	// title strip, as wide as a dot's.
+	cvMetaCountPad = 3
+	// cvMetaDot is the dot between two parts in the strip: drawn, since a
+	// font's own rides over the icons or comes a whole character wide.
+	cvMetaDot = 2
+	// cvMetaCountEnd is the room after the count, which a button's box has
+	// of its own: the dot stands midway between its neighbours.
+	cvMetaCountEnd = 6
+)
 
 // cvMetaCountW is the room the count takes in the title strip's meta,
 // with the dot after it.
 func (a *App) cvMetaCountW(c *ui.Context, ts *threadState) float32 {
-	l := a.cvMetaLook()
-	w, _ := c.MeasureText(0, ui.Span{Text: cvMetaCountText(cvMetaCount(ts)), Size: l.fs})
-	d, _ := c.MeasureText(0, ui.Span{Text: "·", Size: l.fs})
-	return cvMetaCountPad + w + d + 2*3 + 2*tbToolGap
+	w, _ := c.MeasureText(0, ui.Span{Text: cvMetaCountText(cvMetaCount(ts)), Size: a.cvMetaLook(c).fs})
+	return cvMetaCountPad + w + cvMetaCountEnd + cvMetaDot + 2*3 + 2*tbToolGap
 }
 
 // cvMeta is ThreadMetaSummary: incognito eye, message count, workspace
@@ -315,7 +325,7 @@ func (a *App) cvMetaCountW(c *ui.Context, ts *threadState) float32 {
 func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *threadState) {
 	n := cvMetaCount(ts)
 	ws := a.cvThreadWorkspace()
-	l := a.cvMetaLook()
+	l := a.cvMetaLook(c)
 	row := ui.Row(c.Key("cv-meta")).Height(cvMetaH).AlignItems(ui.Center).Gap(4.875)
 	if l.strip {
 		// The buttons' boxes hold their own room, as the tools' do.
@@ -349,7 +359,7 @@ func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *thread
 			count := ui.Text(c, cvMetaCountText(n)).FontSize(l.fs).LineHeight(l.lh).
 				TextColor(p.MutedForeground).Shrink(0)
 			if l.strip {
-				count.Margin(0, 0, 0, cvMetaCountPad)
+				count.Margin(l.over, cvMetaCountEnd, l.under, cvMetaCountPad)
 			}
 		}
 		if ws == nil {
@@ -364,9 +374,10 @@ func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *thread
 				sep = true
 				return
 			}
-			d := ui.Text(c, "·").FontSize(l.fs).LineHeight(l.lh).TextColor(z6rCrumbFg(p.MutedForeground, 0.5)).Shrink(0)
-			if l.strip {
-				d.Margin(0, 3)
+			if fg := z6rCrumbFg(p.MutedForeground, 0.5); l.strip {
+				ui.Box(c).Size(cvMetaDot, cvMetaDot).Radius(cvMetaDot/2).Background(fg).Margin(0, 3).Shrink(0)
+			} else {
+				ui.Text(c, "·").FontSize(l.fs).LineHeight(l.lh).TextColor(fg).Shrink(0)
 			}
 		}
 		icon := func(svg *ui.SVG, fg ui.Color) {
@@ -388,7 +399,7 @@ func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *thread
 						if ws.IsWorktree {
 							icon(cviGitBranch, p.Primary.Alpha(0.8))
 						}
-						ui.Text(c, name).FontSize(l.fs).LineHeight(l.lh).TextColor(z6rCrumbFg(p.MutedForeground, 0.8)).MaxWidth(w3Num(80, 260)).MaxLines(1).Ellipsis("…")
+						ui.Text(c, name).FontSize(l.fs).LineHeight(l.lh).TextColor(z6rCrumbFg(p.MutedForeground, 0.8)).MaxWidth(w3Num(80, 260)).MaxLines(1).Ellipsis("…").Margin(l.over, 0, l.under, 0)
 					})
 				} else if ws.Path != "" {
 					dot()
@@ -405,7 +416,7 @@ func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *thread
 						icon(cviFolderOpen, fg)
 					}
 					if !crumbed {
-						ui.Text(c, name).FontSize(l.fs).LineHeight(l.lh).TextColor(fg).MaxWidth(w3Num(80, 260)).MaxLines(1).Ellipsis("…")
+						ui.Text(c, name).FontSize(l.fs).LineHeight(l.lh).TextColor(fg).MaxWidth(w3Num(80, 260)).MaxLines(1).Ellipsis("…").Margin(l.over, 0, l.under, 0)
 					}
 				})
 				if b.Clicked() && ws.Path != "" && mygo.App.IsReady() {
@@ -421,7 +432,7 @@ func (a *App) cvMeta(c *ui.Context, p *theme.Palette, incognito bool, ts *thread
 			fg := l.button(b, p, true)
 			b.Children(func() {
 				icon(cviPackage, fg)
-				ui.Text(c, i18n.T("workspace.outputs.label", "Outputs")).FontSize(l.fs).LineHeight(l.lh).TextColor(fg)
+				ui.Text(c, i18n.T("workspace.outputs.label", "Outputs")).FontSize(l.fs).LineHeight(l.lh).TextColor(fg).Margin(l.over, 0, l.under, 0)
 			})
 			a.cv.outTip.hover(c, b.Hovered(), 0)
 			a.cvTooltip(c, p, &a.cv.outTip, b, "cv-out-tip", 0, func() {
@@ -457,20 +468,24 @@ func (a *App) cvShowWorkspaceFolderButton(ws *api.CVWorkspace) bool {
 	return ws != nil && ws.Name != "" && ws.Name != "Default" && !a.cvWorkspaceIsRemote(ws)
 }
 
+// cvThreadWorkspaceID is the id of the folder t works in: its artifacts
+// folder while artifacts are on, else the one it was started in.
+func cvThreadWorkspaceID(t *api.Thread) string {
+	switch {
+	case t == nil:
+	case t.EnableArtifacts && t.ArtifactWorkspaceID != nil:
+		return *t.ArtifactWorkspaceID
+	case t.WorkspaceID != nil:
+		return *t.WorkspaceID
+	}
+	return ""
+}
+
 // cvThreadWorkspace is ChatLayout's workspace fetch for the open thread:
 // its artifact workspace when artifacts are on, else its workspace,
 // fetched once per id.
 func (a *App) cvThreadWorkspace() *api.CVWorkspace {
-	t := a.threadByID(a.current)
-	if t == nil {
-		return nil
-	}
-	id := ""
-	if t.EnableArtifacts && t.ArtifactWorkspaceID != nil {
-		id = *t.ArtifactWorkspaceID
-	} else if t.WorkspaceID != nil {
-		id = *t.WorkspaceID
-	}
+	id := cvThreadWorkspaceID(a.threadByID(a.current))
 	if id == "" {
 		return nil
 	}

@@ -42,7 +42,8 @@ type hdcPromptSt struct {
 	pendingChecks map[string]bool    // optimistic checkbox overrides while toggle RPC is in flight
 	cmdOpen       string             // the command shown whole ("Show all"); another one folds again
 	submitting    bool
-	editing       string // the "Type something" row being written in
+	editing       string               // the "Type something" row being written in
+	editingFor    *herdr.PendingPrompt // the question those words are for
 	draft         string
 	editFocus     bool
 	ghost         bool      // a handed-over banner fading out: reads nothing
@@ -51,6 +52,17 @@ type hdcPromptSt struct {
 	// cursor. kbScroll brings that row into the list's view once.
 	kb       int
 	kbScroll bool
+}
+
+// take shows next; words typed for another question don't go to it.
+func (pr *hdcPromptSt) take(next *herdr.PendingPrompt) {
+	if was := pr.editingFor; pr.editing != "" && was != nil && next != nil {
+		command := func(p *herdr.PendingPrompt) bool { return p.Context != nil && p.Context.Command != nil }
+		if derefStr(was.Question) != derefStr(next.Question) || (command(was) || command(next)) && !herdr.IsSameSubject(was, next) {
+			pr.editing = ""
+		}
+	}
+	pr.prompt = next
 }
 
 // hdcPromptKbRow is the row the keyboard is on: the one ↑/↓ moved to, else
@@ -115,7 +127,7 @@ func (a *App) hdcPromptKey(ps *hdcPaneSt, key ui.Key) bool {
 // hdcBarArea is the AnimatePresence stack over the composer: it opens room
 // for a bar and rises into it, and one bar crossfades to the next.
 func (a *App) hdcBarArea(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcPaneSt, restart *hdcRestart, bar string,
-	subagents []herdr.ChatItem, showsWorking bool, activity string, turnStart time.Time, showScreen func()) {
+	subagents []herdr.SubagentRow, showsWorking bool, activity string, turnStart time.Time, showScreen func()) {
 	sel := ps.sel
 	// One bar handing over to another: the old one crossfades out where it
 	// stood (popLayout RISE exit) while the new one rises in.
@@ -153,11 +165,11 @@ func (a *App) hdcBarArea(c *ui.Context, p *theme.Palette, s *hdcState, ps *hdcPa
 			case shown == "working":
 				// AnimatePresence: the card pops in, and out in the flow
 				// for 0.2s, with the list it showed last.
-				var lists [][]herdr.ChatItem
+				var lists [][]herdr.SubagentRow
 				if ps.subShown && len(subagents) > 0 {
 					lists = append(lists, subagents)
 				}
-				for _, l := range hdcKeepOn(c, ui.Box(c.Key("hdc-sublist")).Absolute().Size(0, 0), lists, func([]herdr.ChatItem) string { return "card" }, 200*time.Millisecond) {
+				for _, l := range hdcKeepOn(c, ui.Box(c.Key("hdc-sublist")).Absolute().Size(0, 0), lists, func([]herdr.SubagentRow) string { return "card" }, 200*time.Millisecond) {
 					a.hdcSubagentList(c, p, ps, l.V, l.Leaving)
 				}
 				// One status bar: the turn and its subagents share the capsule;
@@ -399,7 +411,7 @@ func (ps *hdcPaneSt) stopEffect(name string) {
 func (ps *hdcPaneSt) readPrompt(screen string) *herdr.PendingPrompt {
 	calls := ps.calls()
 	plain := herdr.PromptStripAnsi(screen)
-	if p := herdr.AlignPrompt(herdr.ParsePrompt(plain), calls); p != nil {
+	if p := herdr.AlignPrompt(hdcPromptOn(ps.slashAgent(), screen), calls); p != nil {
 		ps.scrollMu.Lock()
 		defer ps.scrollMu.Unlock()
 		p = herdr.MergeScrolled(ps.scrolled, p)
@@ -409,6 +421,14 @@ func (ps *hdcPaneSt) readPrompt(screen string) *herdr.PendingPrompt {
 	// No question on screen that makes sense: the transcript's, if it
 	// waits on one.
 	return herdr.PromptFromCall(calls, plain)
+}
+
+// slashAgent is whose agent the pane's is ("codex"), however herdr names it.
+func (ps *hdcPaneSt) slashAgent() string {
+	if ps.sel == nil {
+		return ""
+	}
+	return herdr.SlashAgent(ps.sel.Pane.Agent, ps.sel.Pane.SessionAgent)
 }
 
 func (ps *hdcPaneSt) calls() []herdr.ToolCall {
@@ -433,7 +453,7 @@ func hdcPromptRead(ctx context.Context, sel *hdcSel) (string, error) {
 // from its own transcript, which the chat doesn't hold: while one runs and
 // the question on screen is in no call's words, its waiting calls are
 // fetched (GET /api/herdr/subagent) and read with the chat's.
-func (a *App) hdcPendingCalls(ps *hdcPaneSt, calls []herdr.ToolCall, subagents []herdr.ChatItem) {
+func (a *App) hdcPendingCalls(ps *hdcPaneSt, calls []herdr.ToolCall, subagents []herdr.SubagentRow) {
 	if len(subagents) == 0 {
 		ps.subCalls = nil
 	}
@@ -448,7 +468,7 @@ func (a *App) hdcPendingCalls(ps *hdcPaneSt, calls []herdr.ToolCall, subagents [
 		ps.pendingCalls.Store(&calls)
 		if pr := &ps.prompt; pr.screen != "" && !pr.ghost {
 			if next := ps.readPrompt(pr.screen); !herdr.SamePrompt(pr.prompt, next) {
-				pr.prompt = next
+				pr.take(next)
 			}
 		}
 	}
@@ -458,8 +478,8 @@ func (a *App) hdcPendingCalls(ps *hdcPaneSt, calls []herdr.ToolCall, subagents [
 		return
 	}
 	var ids []string
-	for _, it := range subagents {
-		if it.Tool != nil {
+	for i := range subagents {
+		if it := &subagents[i]; !it.Waiting() {
 			ids = append(ids, it.Tool.ID)
 		}
 	}
@@ -526,7 +546,7 @@ func (a *App) hdcPromptRereadPrompt(ctx context.Context, ps *hdcPaneSt, gen int)
 				// been chosen yet.
 				pr.kb, pr.chosen, pr.pendingChecks, pr.answering = 0, "", nil, hdcPromptAnswering{}
 			}
-			pr.prompt = next
+			pr.take(next)
 		}
 	})
 	return next, true
@@ -578,7 +598,7 @@ func (a *App) hdcPromptConfirm(ctx context.Context, ps *hdcPaneSt, gen int, seen
 		pr.screen = text
 		if !same {
 			if pr.prompt == nil || !herdr.SamePrompt(pr.prompt, now) {
-				pr.prompt = now
+				pr.take(now)
 				pr.kb, pr.pendingChecks = 0, nil
 			}
 			if pr.answering.seq == 0 || herdr.IsSameAsk(pr.answering.prompt, seen) {
@@ -586,7 +606,7 @@ func (a *App) hdcPromptConfirm(ctx context.Context, ps *hdcPaneSt, gen int, seen
 			}
 			a.showToast(i18n.T("herdr.prompt.changed", "The question changed on the computer. Nothing was sent."))
 		} else if !herdr.SamePrompt(pr.prompt, now) {
-			pr.prompt = now
+			pr.take(now)
 		}
 	})
 	if !same {
@@ -600,20 +620,51 @@ func (a *App) hdcPromptConfirm(ctx context.Context, ps *hdcPaneSt, gen int, seen
 // approval panel), a pause between their groups.
 func hdcPromptPress(ctx context.Context, sel *hdcSel, number string, row int, p *herdr.PendingPrompt) error {
 	if keys := p.OptionKeys(number); len(keys) > 0 {
-		for i, group := range keys {
-			if i > 0 && !hdcSleep(ctx, 700*time.Millisecond) {
-				return ctx.Err()
-			}
-			if err := sel.Backend.SendKeys(ctx, sel.Pane.ID, group...); err != nil {
-				return err
-			}
-		}
-		return nil
+		return hdcPromptKeys(ctx, sel, keys)
 	}
 	if steps, ok := p.StepsTo(row); ok {
 		return sel.Backend.SendKeys(ctx, sel.Pane.ID, append(herdr.MoveKeys(steps), "enter")...)
 	}
 	return sel.Backend.SendText(ctx, sel.Pane.ID, number)
+}
+
+// hdcPromptKeys sends groups of keys one after the other: the screen has to
+// follow the first before the next means what it should.
+func hdcPromptKeys(ctx context.Context, sel *hdcSel, keys [][]string) error {
+	for i, group := range keys {
+		if i > 0 && !hdcSleep(ctx, 700*time.Millisecond) {
+			return ctx.Err()
+		}
+		if err := sel.Backend.SendKeys(ctx, sel.Pane.ID, group...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hdcPromptWrite puts words in the field option o opens (Dim's "Type your
+// own answer"), in place of what it holds, and sends them.
+func hdcPromptWrite(ctx context.Context, sel *hdcSel, o herdr.PromptOption, words string) error {
+	if len(o.Keys) > 0 {
+		if err := hdcPromptKeys(ctx, sel, o.Keys); err != nil {
+			return err
+		}
+		hdcSleep(ctx, 300*time.Millisecond)
+	}
+	if n := o.Write.Erase; n > 0 {
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = "backspace"
+		}
+		if err := sel.Backend.SendKeys(ctx, sel.Pane.ID, keys...); err != nil {
+			return err
+		}
+	}
+	if err := sel.Backend.SendText(ctx, sel.Pane.ID, words); err != nil {
+		return err
+	}
+	hdcSleep(ctx, 300*time.Millisecond)
+	return hdcPromptKeys(ctx, sel, o.Write.Done)
 }
 
 // hdcPromptTick ticks the box on row: Enter, or Space where the keys under
@@ -645,7 +696,7 @@ func (a *App) hdcPromptChoose(ps *hdcPaneSt, index int, seen *herdr.PendingPromp
 		if option.NoWordsYet() {
 			pr.draft = ""
 		}
-		pr.editing, pr.editFocus = option.Number, false
+		pr.editing, pr.editingFor, pr.editFocus = option.Number, seen, false
 	case option.Checked != nil:
 		// A box toggles optimistically and rolls back if the computer can't be reached.
 		if pr.pendingChecks == nil {
@@ -699,7 +750,7 @@ func (a *App) hdcPromptChoose(ps *hdcPaneSt, index int, seen *herdr.PendingPromp
 		pr.answerSeq++
 		seq := pr.answerSeq
 		pr.answering = hdcPromptAnswering{seq: seq, prompt: seen, at: time.Now()}
-		pr.chosen = option.Number
+		pr.chosen, pr.editing = option.Number, ""
 		a.uxCommitHaptic()
 		dispatch := func() {
 			go func() {
@@ -796,7 +847,9 @@ func hdcPromptOpenWriteIn(ctx context.Context, sel *hdcSel, index int, p *herdr.
 
 // hdcPromptType is type: the user's own words on the "Type something" row,
 // or in the field agy's "Write-in..." opens.
-func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.PendingPrompt) {
+// submit: the card's button was pressed with the words still in the field, so
+// the question is submitted once they are in it.
+func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.PendingPrompt, submit bool) {
 	pr := &ps.prompt
 	words := strings.TrimSpace(text)
 	pr.editing = ""
@@ -813,7 +866,14 @@ func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.P
 		}
 		index := herdr.PromptIndex(index, seen, now)
 		var err error
-		if now.Options[index].IsWriteIn() {
+		if o := now.Options[index]; o.Write != nil {
+			a.update(func() {
+				if ps.prompt.gen == gen {
+					ps.prompt.chosen = o.Number
+				}
+			})
+			err = hdcPromptWrite(ctx, sel, o, words)
+		} else if o.IsWriteIn() {
 			err = hdcPromptOpenWriteIn(ctx, sel, index, now)
 		} else if steps, ok := now.StepsTo(now.RowOfOption(index)); ok {
 			erase := 0
@@ -831,10 +891,11 @@ func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.P
 		} else {
 			return
 		}
-		if err == nil {
+		own := now.Options[index].Write != nil
+		if err == nil && !own {
 			err = sel.Backend.SendText(ctx, sel.Pane.ID, words)
 		}
-		if err == nil && now.Submit == nil {
+		if err == nil && now.Submit == nil && !own {
 			n := now.Options[index].Number
 			a.update(func() {
 				if ps.prompt.gen == gen {
@@ -862,6 +923,13 @@ func (a *App) hdcPromptType(ps *hdcPaneSt, text string, index int, seen *herdr.P
 		}
 		hdcSleep(ctx, 300*time.Millisecond)
 		a.hdcPromptReread(ctx, ps, gen)
+		if sent := now.Options[index].Write; submit && (own && len(sent.Done) == 0 || !own && now.Submit != nil) {
+			a.update(func() {
+				if p := ps.prompt.prompt; ps.prompt.gen == gen && p != nil && len(p.Options) == len(now.Options) && derefStr(p.Question) == derefStr(now.Question) {
+					a.hdcPromptSubmit(ps, p)
+				}
+			})
+		}
 	}()
 }
 
@@ -878,6 +946,11 @@ func (a *App) hdcPromptSubmit(ps *hdcPaneSt, seen *herdr.PendingPrompt) {
 		if now != nil && now.SubmitsByEnter() {
 			sendErr = sel.Backend.SendKeys(ctx, sel.Pane.ID, "enter")
 			if sendErr == nil {
+				hdcSleep(ctx, 400*time.Millisecond)
+				a.hdcPromptReread(ctx, ps, gen)
+			}
+		} else if now != nil && len(now.SubmitKeys) > 0 {
+			if sendErr = hdcPromptKeys(ctx, sel, now.SubmitKeys); sendErr == nil {
 				hdcSleep(ctx, 400*time.Millisecond)
 				a.hdcPromptReread(ctx, ps, gen)
 			}
@@ -999,9 +1072,9 @@ func (a *App) hdcPromptBanner(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, on
 			hdcPromptContext(c.Key("ctx"), p, pr, prompt.Context, maxH)
 		}
 		if prompt != nil {
-			ready := false
+			ready := prompt.SubmitEmpty
 			for _, o := range prompt.Options {
-				if o.Checked != nil && pr.effectiveChecked(o) {
+				if o.Checked != nil && pr.effectiveChecked(o) || o.Number == pr.editing && strings.TrimSpace(pr.draft) != "" {
 					ready = true
 				}
 			}
@@ -1026,15 +1099,21 @@ func (a *App) hdcPromptBanner(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, on
 						a.hdcPromptMore(c.Key("more-below"), p, ps, prompt, prompt.MoreBelow)
 					}
 				})
-				if (prompt.Submit != nil && prompt.Cursor >= 0) || prompt.SubmitsByEnter() {
+				if (prompt.Submit != nil && (prompt.Cursor >= 0 || len(prompt.SubmitKeys) > 0)) || prompt.SubmitsByEnter() {
 					label := i18n.T("herdr.prompt.submit", "Submit")
-					if prompt.Submit != nil {
+					if prompt.Submit != nil && len(prompt.SubmitKeys) == 0 {
 						label = prompt.Submit.Label
+					} else if prompt.Submit != nil && prompt.Submit.Label == "Next" {
+						label = i18n.T("common.next", "Next")
 					}
 					b := hdcPrimaryBtn(c.Key("submit"), p, label, pr.submitting, !ready || pr.submitting)
 					b.Margin(4.875, 4.875, 1.625, 4.875)
 					if b.Clicked() && ready && !pr.submitting {
-						a.hdcPromptSubmit(ps, prompt)
+						if i := hdcPromptEditing(pr); i >= 0 {
+							a.hdcPromptType(ps, pr.draft, i, prompt, true)
+						} else {
+							a.hdcPromptSubmit(ps, prompt)
+						}
 					}
 				}
 			})
@@ -1096,10 +1175,10 @@ func (a *App) hdcPromptOption(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, pr
 			focused := in.Focused()
 			switch {
 			case in.Submitted():
-				a.hdcPromptType(ps, pr.draft, index, prompt)
+				a.hdcPromptType(ps, pr.draft, index, prompt, false)
 			case in.Shortcut(0, ui.KeyEscape):
 				pr.editing = ""
-			case pr.editFocus && !focused: // onBlur
+			case pr.editFocus && !focused && hdcPromptEditing(pr) < 0: // onBlur
 				pr.editing = ""
 			}
 			pr.editFocus = focused
@@ -1121,6 +1200,22 @@ func (a *App) hdcPromptOption(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, pr
 	if row.Clicked() && !editing {
 		a.hdcPromptChoose(ps, index, prompt, onChat)
 	}
+}
+
+// hdcPromptEditing is the row whose field holds words that aren't sent yet, -1
+// without any. They stay when the field loses the focus, and go with the
+// card's button: it used to submit the question without them.
+func hdcPromptEditing(pr *hdcPromptSt) int {
+	words := strings.TrimSpace(pr.draft)
+	if pr.prompt == nil || pr.editing == "" || words == "" {
+		return -1
+	}
+	for i, o := range pr.prompt.Options {
+		if o.Number == pr.editing && (o.NoWordsYet() || words != o.Label) {
+			return i
+		}
+	}
+	return -1
 }
 
 // hdcPromptNumW is the width of the choices' numbers, as wide as the
@@ -1195,7 +1290,7 @@ func hdcCmdRows(cmd string) int {
 func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *herdr.PromptContext, maxH float32) {
 	ui.Column(c).FillWidth().Gap(4.875).Padding(0, 9.75).Children(func() {
 		title := ctx.Title
-		if title == "" && ctx.Command != nil {
+		if title == "" && ctx.Command != nil && !ctx.Untitled {
 			title = i18n.T("herdr.prompt.command", "Command")
 		}
 		if title != "" {
@@ -1222,23 +1317,19 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 			wrap := ui.Box(c.Key("cmd")).FillWidth()
 			hover := wrap.Hovered()
 			wrap.Children(func() {
-				text := func(k string) ui.Element {
-					t := ui.Text(c.Key(k), shown).Font(theme.FontMono).FontSize(12.5).LineHeight(1.5).
-						TextColor(p.Foreground.Alpha(.8)).TextAlign(ui.Start).FillWidth()
-					if fold && !open {
-						t.MaxLines(hdcCmdFold).Ellipsis("…")
+				foldPart(c, "cmd-fold", open, hdcCmdFold*12.5*1.5, func(whole, _ bool) {
+					box := ui.Box(c.Key("cmd-box"))
+					if whole {
+						box = ui.Scroll(c.Key("cmd-scroll")).MaxHeight(maxH)
 					}
-					return t
-				}
-				if open {
-					ui.Scroll(c.Key("cmd-scroll")).FillWidth().MaxHeight(maxH).Padding(0, 22.75, 0, 0).Children(func() {
-						text("t").Selectable()
+					box.FillWidth().Padding(0, 22.75, 0, 0).Children(func() {
+						t := ui.Text(c.Key("t"), shown).Font(theme.FontMono).FontSize(12.5).LineHeight(1.5).
+							TextColor(p.Foreground.Alpha(.8)).TextAlign(ui.Start).FillWidth().Selectable()
+						if fold && !whole {
+							t.MaxLines(hdcCmdFold).Ellipsis("…")
+						}
 					})
-				} else {
-					ui.Box(c.Key("cmd-box")).FillWidth().Padding(0, 22.75, 0, 0).Children(func() {
-						text("t").Selectable()
-					})
-				}
+				})
 				cp := ghostIcon{w: 19.5, radius: radiusMd, icon: 9.75, fg: p.Foreground, hoverFg: p.Foreground}.
 					build(c.Key("copy"), p, hdciCopy, i18n.T("common.copy", "Copy"))
 				cp.Absolute().Top(-1.625).Right(0).Opacity(fadeValue(cp, dimKey{}, boolf(hover), hoverDuration))
@@ -1248,10 +1339,8 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 			})
 			if fold {
 				label := i18n.T("herdr.prompt.showLess", "Show less")
-				icon := cviiChevronUp
 				if !open {
 					label = strings.ReplaceAll(i18n.T("herdr.prompt.showAll", "Show all {{count}} lines"), "{{count}}", itoa(strings.Count(shown, "\n")+1))
-					icon = hdciChevronDown
 				}
 				b := ui.ButtonBase(c.Key("fold")).AlignSelf(ui.Start).AlignItems(ui.Center).Gap(3.25).Radius(radiusMd).Padding(1.625, 0).Label(label)
 				fg := p.MutedForeground
@@ -1260,7 +1349,7 @@ func hdcPromptContext(c *ui.Context, p *theme.Palette, pr *hdcPromptSt, ctx *her
 				}
 				b.Children(func() {
 					ui.Text(c, label).FontSize(12).LineHeight(1.4).TextColor(fg).Transition(colorFade(hoverDuration))
-					ui.Icon(c, icon).Size(9.75, 9.75).TextColor(fg).Shrink(0)
+					foldTurn(c, ui.Icon(c, hdciChevronDown).Size(9.75, 9.75).TextColor(fg).Shrink(0), open, 0, 180)
 				})
 				if b.Clicked() {
 					if open {

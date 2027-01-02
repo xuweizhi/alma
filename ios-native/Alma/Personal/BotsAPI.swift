@@ -119,6 +119,78 @@ struct BotTemplate: Identifiable, Equatable, Sendable {
     }
 }
 
+/// A role file on the computer (a markdown agent, ~/.claude/agents and the
+/// like) that a new bot can start from: `createBot`'s "role" names it.
+struct BotRole: Identifiable, Equatable, Sendable {
+    var id: String { file }
+    /// The file's own name, a plugin's as "plugin:name".
+    let file: String
+    /// The name a bot takes from it.
+    let name: String
+    let summary: String
+
+    init?(_ j: JSONValue) {
+        guard let file = j["name"]?.string, !file.isEmpty else { return nil }
+        self.file = file
+        let own = j["source"]?.string == "plugin" ? file.split(separator: ":", maxSplits: 1).last.map(String.init) : nil
+        name = own ?? file
+        summary = j["description"]?.string ?? ""
+    }
+
+    /// The ones that match a search: names first.
+    static func matching(_ search: String, in roles: [BotRole]) -> [BotRole] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return roles }
+        let named = roles.filter { $0.file.localizedCaseInsensitiveContains(q) }
+        return named + roles.filter {
+            !$0.file.localizedCaseInsensitiveContains(q) && $0.summary.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    /// The repository ("owner/repo") a GitHub link in the search is for; nil
+    /// for any other text.
+    static func repository(in search: String) -> String? {
+        let s = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: s.contains("://") ? s : "https://" + s),
+              ["github.com", "www.github.com", "raw.githubusercontent.com"].contains(u.host()?.lowercased() ?? "")
+        else { return nil }
+        let parts = u.path().split(separator: "/")
+        guard parts.count >= 2 else { return nil }
+        let repo = parts[1].hasSuffix(".git") ? parts[1].dropLast(4) : parts[1]
+        return repo.isEmpty ? nil : "\(parts[0])/\(repo)"
+    }
+}
+
+/// The role files a new bot can start from, and the GitHub repositories
+/// ("owner/repo") some came from.
+struct BotRoleFiles: Equatable, Sendable {
+    var roles: [BotRole] = []
+    /// Nil from a computer whose Alma can't bring role files in.
+    var repositories: [String]?
+
+    init() {}
+
+    init(_ j: JSONValue?) {
+        roles = (j?["roles"]?.array ?? []).compactMap(BotRole.init)
+        repositories = j?["collections"]?.array?.compactMap { $0["from"]?.string }
+    }
+
+    func has(_ repository: String) -> Bool {
+        repositories?.contains { $0.caseInsensitiveCompare(repository) == .orderedSame } ?? false
+    }
+
+    /// Why a link brought nothing in.
+    static func reason(_ error: any Error) -> String {
+        switch (error as? APIError)?.status {
+        case 404: String(localized: "GitHub has no public repository or branch at this link")
+        case 413: String(localized: "Too many role files at once. Link to one of the folders instead.")
+        case 422: String(localized: "No role files behind this link")
+        case 502: String(localized: "GitHub can’t be reached")
+        default: error.localizedDescription
+        }
+    }
+}
+
 struct BotProposal: Identifiable, Equatable, Sendable {
     let id: String
     var name: String
@@ -128,8 +200,11 @@ struct BotProposal: Identifiable, Equatable, Sendable {
     var avatar: String?
     var color: String?
     var soul: String?
+    var model: String?
     var proposedByBotId: String?
     var status: String
+    /// The position it asks for; nil for a bot that another bot proposed.
+    var application: BotApplication?
 
     init?(_ j: JSONValue) {
         guard let id = j["id"]?.string else { return nil }
@@ -142,8 +217,10 @@ struct BotProposal: Identifiable, Equatable, Sendable {
         avatar = (inp["avatar"]?.string ?? j["avatar"]?.string).flatMap { $0.isEmpty ? nil : $0 }
         color = (inp["color"]?.string ?? j["color"]?.string).flatMap { $0.isEmpty ? nil : $0 }
         soul = inp["soul"]?.string ?? j["soul"]?.string
+        model = (inp["model"]?.string ?? j["model"]?.string).flatMap { $0.isEmpty ? nil : $0 }
         proposedByBotId = j["proposedByBotId"]?.string
         status = j["status"]?.string ?? "pending"
+        application = j["application"].flatMap(BotApplication.init)
     }
 }
 
@@ -371,7 +448,7 @@ func botGroupRoomTitle(_ names: [String]) -> String {
 extension AlmaAPI {
     /// nil when the Mac's Alma predates multi-bot support (404).
     /// `raw` is the bots as the Mac sent them, for the phone's copy.
-    func botsOverview() async throws -> (bots: [BotProfile], templates: [BotTemplate], proposals: [BotProposal], arranged: Bool?, raw: JSONValue)? {
+    func botsOverview() async throws -> (bots: [BotProfile], templates: [BotTemplate], proposals: [BotProposal], recruiting: BotRecruiting?, arranged: Bool?, raw: JSONValue)? {
         let r = try await backend.get("/api/bots?all=1")
         if r.status == 404 { return nil }
         let j = try check(r).json
@@ -385,7 +462,7 @@ extension AlmaAPI {
                 templates = (tr.json?["templates"]?.array ?? []).compactMap(BotTemplate.init)
             }
         }
-        return (bots, templates, proposals, j?["arranged"]?.bool, .array(list))
+        return (bots, templates, proposals, j?["recruiting"].flatMap(BotRecruiting.init), j?["arranged"]?.bool, .array(list))
     }
 
     /// An answer without the list it was asked for is no empty list.
@@ -395,15 +472,32 @@ extension AlmaAPI {
 
     /// `user` is the bot's own USER.md, "" when it reads the owner's; nil
     /// when it can't have one (the default bot, or an older server).
-    func botDetail(_ id: String) async throws -> (bot: BotProfile, soul: String, user: String?, groups: [BotGroupMembership]) {
+    /// `soul` is nil when the answer has none: unread, not empty.
+    func botDetail(_ id: String) async throws -> (bot: BotProfile, soul: String?, user: String?, groups: [BotGroupMembership]) {
         let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         let j = try check(await backend.get("/api/bots/\(enc)")).json
         guard let bot = (j?["bot"] ?? j).flatMap(BotProfile.init) else {
             throw APIError(status: 500, message: "Bad bot payload")
         }
-        let soul = j?["soul"]?.string ?? ""
+        let soul = j?["soul"]?.string
         let groups = (j?["groups"]?.array ?? []).compactMap(BotGroupMembership.init)
         return (bot, soul, j?["user"]?.string, groups)
+    }
+
+    /// The role files a new bot can start from; none from an older server.
+    func botRoles() async throws -> BotRoleFiles {
+        BotRoleFiles(try check(await backend.get("/api/bots/templates")).json)
+    }
+
+    /// Brings the role files behind a GitHub link to the computer, or what
+    /// changed there since; answers with what there is then.
+    func importBotRoles(_ link: String) async throws -> BotRoleFiles {
+        BotRoleFiles(try check(await backend.post("/api/bots/roles/import", json: ["url": .string(link)])).json)
+    }
+
+    /// Takes a repository's role files off the computer again.
+    func removeBotRoles(_ repository: String) async throws -> BotRoleFiles {
+        BotRoleFiles(try check(await backend.post("/api/bots/roles/remove", json: ["from": .string(repository)])).json)
     }
 
     @discardableResult
@@ -413,9 +507,11 @@ extension AlmaAPI {
         return bot
     }
 
+    /// `own` is what the form says over the template's words.
     @discardableResult
-    func createBotFromTemplate(_ templateId: String) async throws -> BotProfile {
-        let j = try check(await backend.post("/api/bots/from-template", json: ["templateId": .string(templateId)])).json
+    func createBotFromTemplate(_ templateId: String, own: [String: JSONValue] = [:]) async throws -> BotProfile {
+        let body = own.merging(["templateId": .string(templateId)]) { _, id in id }
+        let j = try check(await backend.post("/api/bots/from-template", json: .object(body))).json
         guard let bot = j.flatMap(BotProfile.init) else { throw APIError(status: 500, message: "Bad bot payload") }
         return bot
     }
@@ -453,9 +549,6 @@ extension AlmaAPI {
         return tid
     }
 
-    func decideBotProposal(_ id: String, approve: Bool) async throws {
-        _ = try check(await backend.post("/api/bots/proposals/\(id)", json: ["decision": .string(approve ? "approve" : "deny")]))
-    }
 
     func groupTargets() async throws -> (targets: [GroupTarget], memberships: [BotGroupMembership], bindings: [BotChannelBinding]) {
         let r = try await backend.get("/api/groups/targets")

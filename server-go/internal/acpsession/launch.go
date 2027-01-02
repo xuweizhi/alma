@@ -207,6 +207,7 @@ var BuiltinAcpAgents = map[string]AcpAgentSetting{
 	"gemini":          {"@google/gemini-cli", "gemini", []string{"--experimental-acp"}, "npm install -g @google/gemini-cli", ""},
 	"agy-acp":         {"agy-acp", "agy-acp", []string{}, "npm install -g agy-acp", ""},
 	"dsh":             {PackageName: "@deepseek-ai/dsh", BinName: "dsh", DefaultArgs: []string{"--profile", "acp"}, InstallHint: "npm install -g @deepseek-ai/dsh", NpxVersion: "latest"},
+	"codebuddy":       {PackageName: "@tencent-ai/codebuddy-code", BinName: "codebuddy", DefaultArgs: []string{"--acp"}, InstallHint: "npm install -g @tencent-ai/codebuddy-code", NpxVersion: "latest"},
 }
 
 // LegacyCodexAcpPackage is Zed's deprecated adapter.
@@ -422,6 +423,7 @@ func (h Host) acpExtraPathDirs() []string {
 		filepath.Join(home, ".local", "bin"), filepath.Join(home, "bin"), filepath.Join(home, ".claude", "local"),
 		"/usr/local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin",
 		filepath.Join(home, ".bun", "bin"), filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".npm-global", "bin"),
+		filepath.Join(home, ".opencode", "bin"), // its installer's; the PATH line goes to one shell's file only
 	}
 }
 

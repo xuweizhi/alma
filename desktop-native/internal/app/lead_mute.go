@@ -13,6 +13,7 @@ package app
 // electron/lead/notifyMute.ts.
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/yetone/alma/desktop-native/internal/herdr"
@@ -59,7 +60,13 @@ func (a *App) leadMutesHerdr(hostID, pane string, needsYou bool) bool {
 	if !mute || (needsYou && keep) || pane == "" {
 		return false
 	}
-	return leadChildNotifyMuted(mute, keep, a.isLeadChildRef(leadHerdrRef(hostID, hostID != "" && hostID != herdr.LocalHostID, pane)), needsYou)
+	child := func(host, pane string) bool {
+		return a.isLeadChildRef(leadHerdrRef(host, host != "" && host != herdr.LocalHostID, pane))
+	}
+	// A lead here knows its child on another computer by this one's row of
+	// it, and the alert is that computer's (herdr/mesh.go).
+	is := child(hostID, pane) || slices.ContainsFunc(a.hdsTwins(hostID, pane), func(at herdr.MeshPane) bool { return child(at.Host, at.Pane) })
+	return leadChildNotifyMuted(mute, keep, is, needsYou)
 }
 
 // isLeadChildRef reports whether ref ("alma:<id>", "herdr:<pane>" or

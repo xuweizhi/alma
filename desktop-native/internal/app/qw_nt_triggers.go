@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/lazyre"
+	"github.com/yetone/alma/desktop-native/internal/mdline"
 )
 
 // The notifications Electron's main process raises, which the headless
@@ -29,6 +31,7 @@ import (
 
 // qwNtOnEvent sees every /ws/threads frame. Runs on the UI thread.
 func (a *App) qwNtOnEvent(ev api.Event) {
+	a.qq2006OnThreadEvent(ev) // qq2006_events.go
 	switch ev.Type {
 	case "generation_completed":
 		var d struct {
@@ -37,8 +40,11 @@ func (a *App) qwNtOnEvent(ev api.Event) {
 			Quiet              bool   `json:"quiet"`
 			Overview           string `json:"notificationOverview"`
 			ChannelMapped      bool   `json:"channelMapped"`
+			// A background run of the personal agent: the main
+			// conversation's report of it is what notifies.
+			ReportedInMain bool `json:"reportedInMain"`
 		}
-		if json.Unmarshal(ev.Data, &d) != nil || d.ThreadID == "" || d.AssistantMessageID == "" || d.Quiet || d.ChannelMapped {
+		if json.Unmarshal(ev.Data, &d) != nil || d.ThreadID == "" || d.AssistantMessageID == "" || d.Quiet || d.ChannelMapped || d.ReportedInMain {
 			return
 		}
 		if !a.hdsAlmaOn() || !a.d1ChatNotificationsEnabled() {
@@ -57,6 +63,8 @@ func (a *App) qwNtOnEvent(ev api.Event) {
 			return
 		}
 		a.qwNtHoldReply(d.ThreadID, d.AssistantMessageID, d.Overview)
+	case "message_added":
+		a.qwNtOnReport(ev.Data)
 	case "thread_generating":
 		var d struct {
 			ID           string `json:"id"`
@@ -95,7 +103,11 @@ var qwNtSettleGrace = 5 * time.Second
 var qwNtHeld = map[string]*time.Timer{}
 
 // qwNtFireReply raises a held reply's notification (a test replaces it).
-var qwNtFireReply = (*App).qwNtReplyNotification
+// Set in init: opening a thread can pick a computer, which connects to it,
+// which reads this (an initialization cycle otherwise).
+var qwNtFireReply func(a *App, threadID, messageID, overview string)
+
+func init() { qwNtFireReply = (*App).qwNtReplyNotification }
 
 func (a *App) qwNtHoldReply(threadID, messageID, overview string) {
 	qwNtDropHeld(threadID)
@@ -109,6 +121,7 @@ func (a *App) qwNtHoldReply(threadID, messageID, overview string) {
 			if a.generating[threadID] {
 				return // running again: this run's end notifies
 			}
+			a.qq2006ChatChanged(threadID, qq2006Done) // qq2006_events.go
 			qwNtFireReply(a, threadID, messageID, overview)
 		})
 	})
@@ -130,7 +143,6 @@ func qwNtDeref(s *string) string {
 }
 
 var (
-	qwNtBlankLine = lazyre.New(`\n\s*\n`)
 	qwNtSpaces    = lazyre.New(`\s+`)
 	qwNtThinkTags = [][2]string{{"<thinking>", "</thinking>"}, {"<think>", "</think>"}, {"<thought>", "</thought>"}}
 )
@@ -308,7 +320,7 @@ func qwNtAttemptCompletionResult(p api.Part) string {
 }
 
 // qwNtReplyPreview is the first paragraph of the final reply phase (after the
-// last tool call, or the tool-AttemptCompletion result), whitespace collapsed,
+// last tool call, or the tool-AttemptCompletion result), in plain words,
 // clamped to 110 characters. A turn that ends on a tool call (a card drawn, a
 // file sent) gives the last text before it; one without text gives "".
 func qwNtReplyPreview(parts []api.Part) string {
@@ -344,8 +356,7 @@ func qwNtReplyPreview(parts []api.Part) string {
 	if text == "" {
 		return ""
 	}
-	first := qwNtBlankLine.Split(text, 2)[0]
-	return qwNtClamp(strings.TrimSpace(qwNtSpaces.ReplaceAllString(first, " ")))
+	return qwNtClamp(mdline.Opening(text))
 }
 
 // qwNtClamp is fireBackgroundReplyNotification's clamp: 110 characters.
@@ -366,7 +377,7 @@ func qwNtReplyBody(msg *api.Message, overview string) string {
 	if msg != nil && n4IsSilentReply(msg, false) {
 		return ""
 	}
-	preview := qwNtClamp(strings.TrimSpace(qwNtSpaces.ReplaceAllString(overview, " ")))
+	preview := qwNtClamp(mdline.All(overview))
 	if preview == "" && msg != nil {
 		preview = qwNtReplyPreview(msg.Message.Parts)
 	}
@@ -374,6 +385,34 @@ func qwNtReplyBody(msg *api.Message, overview string) string {
 		return ""
 	}
 	return preview
+}
+
+// qwNtOnReport is a background run's result, told in the conversation that
+// asked for it. The run's own end says reportedInMain and stays silent, so
+// this row is what notifies, once, as a reply of that conversation. It is
+// posted without a turn: no generation_completed comes for it.
+func (a *App) qwNtOnReport(data []byte) {
+	if !bytes.Contains(data, []byte(`"personal"`)) {
+		return
+	}
+	var m api.Message
+	if json.Unmarshal(data, &m) != nil || m.ID == "" || m.ThreadID == "" || m.Role() != "assistant" {
+		return
+	}
+	var n api.D6NoticeMeta
+	if !msgMeta(&m, "personal", &n) || n.Type != "message" || n.RunID == "" || n.Status == "progress" {
+		return
+	}
+	if !a.hdsAlmaOn() || !a.d1ChatNotificationsEnabled() {
+		return
+	}
+	if t := a.threadByID(m.ThreadID); t != nil && ux28Snoozed(t, time.Now()) {
+		return
+	}
+	if !a.qwNtClaim() {
+		return
+	}
+	a.qwNtHoldReply(m.ThreadID, m.ID, "")
 }
 
 // qwNtReplyNotification reads the finished reply as the server stored it,
@@ -395,7 +434,7 @@ func (a *App) qwNtReplyNotification(threadID, messageID, overview string) {
 			}
 		}
 		preview := qwNtReplyBody(msg, overview)
-		if preview == "" {
+		if preview == "" || y1IsHiddenDuplicateReply(msg) {
 			return
 		}
 		title := strings.TrimSpace(th.Title)

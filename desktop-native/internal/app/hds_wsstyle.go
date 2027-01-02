@@ -63,14 +63,23 @@ type hdsWsStat struct {
 }
 
 // hdsWsStats counts each space's tabs and working agents and finds the
-// ones waiting on you; "" is every space together.
-func hdsWsStats(snap herdr.Snapshot) map[string]hdsWsStat {
-	return hdsWsStatsAt(snap, 0)
+// ones waiting on you, without the snoozed ones and the chats put away; ""
+// is every space together.
+func (a *App) hdsWsStats(sel hdsSel, nowMs int64) map[string]hdsWsStat {
+	return hdsWsStatsOf(sel.State.Snapshot, nowMs, a.hdsPutAway(sel, nowMs))
 }
 
-// hdsWsStatsAt is hdsWsStats with snoozed panes excluded from waiting when
-// nowMs > 0.
-func hdsWsStatsAt(snap herdr.Snapshot, nowMs int64) map[string]hdsWsStat {
+// hdsPutAway says whether a chat's tab is in Later or Done. A computer whose
+// Alma keeps no Later has it in this app.
+func (a *App) hdsPutAway(sel hdsSel, nowMs int64) func(tabID string) bool {
+	st := sel.State
+	if sel.Host != nil {
+		st.Later = a.hdsLaterTabs(sel.Host.ID)
+	}
+	return st.PutAway(nowMs)
+}
+
+func hdsWsStatsOf(snap herdr.Snapshot, nowMs int64, away func(tabID string) bool) map[string]hdsWsStat {
 	out := map[string]hdsWsStat{}
 	all := hdsWsStat{}
 	for _, ws := range snap.Workspaces {
@@ -90,12 +99,12 @@ func hdsWsStatsAt(snap herdr.Snapshot, nowMs int64) map[string]hdsWsStat {
 		st := out[w.ID]
 		switch pn.AgentStatus {
 		case herdr.StatusWorking:
-			if nowMs == 0 || !pn.IsSnoozed(nowMs) {
+			if !pn.IsSnoozed(nowMs) {
 				st.working++
 				all.working++
 			}
 		case herdr.StatusBlocked:
-			if nowMs == 0 || !pn.IsSnoozed(nowMs) {
+			if !pn.IsSnoozed(nowMs) && !away(pn.TabID) {
 				st.waiting = true
 				all.waiting = true
 			}
@@ -593,43 +602,48 @@ func hdsWsSteps(p *theme.Palette) (base, mid, top ui.Color) {
 func (a *App) hdsWsCards(c *ui.Context, p *theme.Palette, sel hdsSel, selected string) {
 	s := &a.hds
 	snap := sel.State.Snapshot
-	stats := hdsWsStats(snap)
+	stats := a.hdsWsStats(sel, c.Now().UnixMilli())
 	var pinnedWs []string
 	if sel.Host != nil {
 		pinnedWs = a.hdsPinnedWorkspaces(sel.Host.ID)
 	}
 	spaces := hdsWsSpaces(snap, s.spaceSort, pinnedWs...)
-	shown := spaces
-	more := 0
-	if !s.wsCardsOpen && len(spaces) > hdsWsCardsFolded {
+	some, more := spaces, 0
+	if len(spaces) > hdsWsCardsFolded {
 		var hidden []*herdr.Workspace
-		shown, hidden = hdsFoldedSpaces(spaces, selected, hdsWsCardsFolded)
+		some, hidden = hdsFoldedSpaces(spaces, selected, hdsWsCardsFolded)
 		more = len(hidden)
 	}
 	canMove := hdsWsCanMove(sel, s.spaceSort, pinnedWs)
 	if !canMove {
 		s.wsDrag = nil
 	}
-	if d := s.wsDrag; d != nil {
-		shown = hdsWsInOrder(shown, d.order)
-	}
 	col := ui.Column(c.Key("hds-chips")).Shrink(0).Gap(6).Padding(2, 0)
 	a.hdsWsRecordBottom(col)
 	col.Children(func() {
-		// One grid holds every card, so one dragged to another row is
-		// still the same card under the pointer.
-		grid := ui.Grid(c.Key("wsgrid")).Columns(2).Gap(hdsWsGap)
-		g := grid.LayoutBounds()
-		ids := make([]string, len(shown))
-		for i, w := range shown {
-			ids[i] = hdsWsID(w)
-		}
-		grid.Children(func() {
-			for i, w := range shown {
-				a.hdsWsCard(c, p, sel, w, selected, stats, canMove && w != nil, g, i, ids)
+		s.folding = foldPart(c, "wscards", s.wsCardsOpen || more == 0, 0, func(whole, _ bool) {
+			shown := some
+			if whole {
+				shown = spaces
 			}
-		})
-		if more > 0 || s.wsCardsOpen && len(spaces) > hdsWsCardsFolded {
+			if d := s.wsDrag; d != nil {
+				shown = hdsWsInOrder(shown, d.order)
+			}
+			// One grid holds every card, so one dragged to another row is
+			// still the same card under the pointer.
+			grid := ui.Grid(c.Key("wsgrid")).Columns(2).Gap(hdsWsGap)
+			g := grid.LayoutBounds()
+			ids := make([]string, len(shown))
+			for i, w := range shown {
+				ids[i] = hdsWsID(w)
+			}
+			grid.Children(func() {
+				for i, w := range shown {
+					a.hdsWsCard(c, p, sel, w, selected, stats, canMove && w != nil, g, i, ids)
+				}
+			})
+		}) || s.folding
+		if more > 0 {
 			label := i18n.T("herdr.sidebar.wsLess", "Show less")
 			if !s.wsCardsOpen {
 				label = i18n.T("herdr.sidebar.wsMore", "{{count}} more", "count", strconv.Itoa(more))
@@ -731,15 +745,18 @@ func (a *App) hdsWsCard(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.W
 		tile = base
 	}
 	name = fadeColor(b, fgKey{}, name, 200*time.Millisecond)
-	logo := a.hdsWsIcon(sel, id) // hds_wsicons.go: the project's own logo
+	look := a.hdsWsLookOf(sel, id) // hds_wsicons.go: the project's own logo
+	plate, plated := look.tone.plate(p.Dark)
 	b.Children(func() {
 		mk := ui.Box(c.Key("wsmark:"+id)).Size(22, 22).Shrink(0).Radius(6).Justify(ui.Center).AlignItems(ui.Center)
-		if logo == nil { // a logo goes without the tile, as a project's in the sidebar
+		if look.img == nil { // a logo goes without the tile, as a project's in the sidebar
 			mk.Background(tile).Transition(colorFade(200 * time.Millisecond))
+		} else if plated {
+			mk.Background(plate)
 		}
 		mk.Children(func() {
-			if logo != nil {
-				ui.Image(c, logo).Size(22, 22).Fit(ui.Contain).Radius(5)
+			if look.img != nil {
+				hdsLogoImage(c, look, 22, 5, plated)
 				return
 			}
 			if ws == nil {
@@ -820,7 +837,7 @@ func (a *App) hdsWsDrop(sel hdsSel, ws herdr.Workspace) {
 	}
 	s.wsDropped = time.Now()
 	var all, order []string
-	for _, w := range sel.State.Snapshot.Workspaces {
+	for _, w := range sel.whole().State.Snapshot.Workspaces {
 		all = append(all, w.ID)
 	}
 	for _, id := range d.order {
@@ -845,7 +862,7 @@ func (a *App) hdsWsDrop(sel hdsSel, ws herdr.Workspace) {
 func (a *App) hdsWsDeck(c *ui.Context, p *theme.Palette, sel hdsSel, selected string) {
 	s := &a.hds
 	snap := sel.State.Snapshot
-	stats := hdsWsStats(snap)
+	stats := a.hdsWsStats(sel, c.Now().UnixMilli())
 	spaces := a.hdsWsSpacesOf(sel)
 	at := 0
 	for i, w := range spaces {
@@ -999,7 +1016,7 @@ func (a *App) hdsWsDropdownView(c *ui.Context, p *theme.Palette, sel hdsSel, sel
 	s := &a.hds
 	snap := sel.State.Snapshot
 	nowMs := c.Now().UnixMilli()
-	stats := hdsWsStatsAt(snap, nowMs)
+	stats := a.hdsWsStats(sel, nowMs)
 	var cur *herdr.Workspace
 	if selected != "" {
 		cur = snap.FindWorkspace(selected)
@@ -1118,7 +1135,7 @@ func (a *App) hdsSpaceMenuBody(c *ui.Context, p *theme.Palette, sel hdsSel, pid,
 	s := &a.hds
 	snap := sel.State.Snapshot
 	nowMs := c.Now().UnixMilli()
-	stats := hdsWsStatsAt(snap, nowMs)
+	stats := a.hdsWsStats(sel, nowMs)
 	all, marks := i18n.T("herdr.sidebar.all", "All"), look == hdsSpaceMarks
 	if marks {
 		all = i18n.T("herdr.sidebar.wsAll", "All workspaces")

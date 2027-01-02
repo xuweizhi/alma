@@ -9,6 +9,7 @@ package app
 import (
 	"hash/maphash"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,11 +28,15 @@ type hdcChangedFile struct {
 	add, del int
 	line     int         // the first line changed, 0 when not known
 	changes  []hdcChange // each edit, write or patch hunk, in order
+	made     bool        // the first change is the file's whole text: a patch added it
 }
 
 // hdcChange is one change to a file: the text it replaced and its
 // replacement (a write replaced nothing).
-type hdcChange struct{ old, new string }
+type hdcChange struct {
+	old, new string
+	at       diffAt // where in the file, as far as its tool told (df_hunks.go)
+}
 
 // hdcChanges gathers what a turn's tool calls changed, in the order they
 // first touched each file.
@@ -98,12 +103,14 @@ func hdcLineCounts(oldS, newS string) hdcCounts {
 	return n
 }
 
-func (h *hdcChanges) diff(path, oldS, newS string) {
+func (h *hdcChanges) diff(path, oldS, newS string) { h.change(path, hdcChange{old: oldS, new: newS}) }
+
+func (h *hdcChanges) change(path string, ch hdcChange) {
 	f := h.file(path)
-	if oldS != "" || newS != "" {
-		f.changes = append(f.changes, hdcChange{oldS, newS})
+	if ch.old != "" || ch.new != "" || ch.at.patch != "" {
+		f.changes = append(f.changes, ch)
 	}
-	n := hdcLineCounts(oldS, newS)
+	n := hdcLineCounts(ch.old, ch.new)
 	f.add, f.del = f.add+n.add, f.del+n.del
 	if f.line == 0 {
 		f.line = n.line
@@ -115,7 +122,38 @@ func (h *hdcChanges) write(path, s string) {
 	f := h.file(path)
 	if s != "" {
 		f.add += strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
-		f.changes = append(f.changes, hdcChange{"", s})
+		f.changes = append(f.changes, hdcChange{new: s, at: diffAt{whole: true}})
+	}
+}
+
+// settle counts the files the turn wrote whole and then changed again as
+// their one diff shows them: what it wrote and took out again is in neither
+// count.
+func (h *hdcChanges) settle() {
+	for i := range h.files {
+		f := &h.files[i]
+		if len(f.changes) < 2 || !slices.ContainsFunc(f.changes, func(ch hdcChange) bool { return ch.at.whole }) {
+			continue
+		}
+		var sum maphash.Hash
+		sum.SetSeed(hdcCountSeed)
+		for _, ch := range f.changes {
+			maphash.WriteComparable(&sum, ch)
+		}
+		key := [2]uint64{sum.Sum64(), uint64(len(f.changes))}
+		hdcCountMu.Lock()
+		n, kept := hdcCountKept[key]
+		hdcCountMu.Unlock()
+		if !kept {
+			var ok bool
+			if n, ok = diffCounts(f.changes); !ok {
+				n = hdcCounts{add: f.add, del: f.del, line: f.line}
+			}
+			hdcCountMu.Lock()
+			hdcCountKept[key] = n
+			hdcCountMu.Unlock()
+		}
+		f.add, f.del, f.line = n.add, n.del, n.line
 	}
 }
 
@@ -172,9 +210,10 @@ func (h *hdcChanges) add(t *herdr.ToolCall) {
 func (h *hdcChanges) patch(s string) {
 	var f *hdcChangedFile
 	var o, n []string
+	added := false // the lines are a file's the patch makes
 	hunk := func() {
 		if f != nil && (len(o) > 0 || len(n) > 0) {
-			f.changes = append(f.changes, hdcChange{strings.Join(o, "\n"), strings.Join(n, "\n")})
+			f.changes = append(f.changes, hdcChange{old: strings.Join(o, "\n"), new: strings.Join(n, "\n"), at: diffAt{whole: added}})
 		}
 		o, n = nil, nil
 	}
@@ -184,6 +223,8 @@ func (h *hdcChanges) patch(s string) {
 		case strings.HasPrefix(l, "*** Add File: "), strings.HasPrefix(l, "*** Update File: "), strings.HasPrefix(l, "*** Delete File: "):
 			hunk()
 			f = h.file(strings.TrimSpace(l[strings.Index(l, ": ")+2:]))
+			added = strings.HasPrefix(l, "*** Add")
+			f.made = f.made || added && len(f.changes) == 0
 		case strings.HasPrefix(l, "*** Move to: ") && f != nil:
 			// the file's new name keeps its counts
 			to := strings.TrimSpace(strings.TrimPrefix(l, "*** Move to: "))
@@ -203,6 +244,9 @@ func (h *hdcChanges) patch(s string) {
 		case strings.HasPrefix(l, " "):
 			o, n = append(o, l[1:]), append(n, l[1:])
 		}
+	}
+	if f != nil && outCut(s) {
+		f.made = false // the server cut the patch short, in this file
 	}
 }
 
@@ -269,33 +313,35 @@ func (a *App) hdcChangedStat(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 	}
 	b.Children(func() {
 		hdcDiffStat(c, p, add, del)
-		ic := luChevronRight
-		if shown {
-			ic = luChevronDown
-		}
-		ui.Icon(c, ic).Size(11.375, 11.375).TextColor(p.MutedForeground).Shrink(0)
+		foldTurn(c, ui.Icon(c, luChevronRight).Size(11.375, 11.375).TextColor(p.MutedForeground).Shrink(0), shown, 0, 90)
 	})
 }
 
 // hdcChangedCard is the files a finished turn changed, once its footer's
 // "+N −M" is clicked: each with its counts, its diff under it.
 func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id string, files []hdcChangedFile) {
-	key := hdcChangedKey(ps, id)
-	if len(files) == 0 || !a.hdcChangedShown[key] {
+	if len(files) == 0 {
 		return
 	}
+	foldBody(c, "hdc-changed-fold", a.hdcChangedShown[hdcChangedKey(ps, id)], foldOpts{over: chatBlock}, func(in ui.Element, _ bool) {
+		in.Children(func() { a.hdcChangedCardIn(c, p, ps, id, files) })
+	})
+}
+
+func (a *App) hdcChangedCardIn(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id string, files []hdcChangedFile) {
+	key := hdcChangedKey(ps, id)
 	cwd, local := "", false
 	if ps.sel != nil {
-		cwd, local = ps.sel.Pane.Cwd, !ps.sel.Remote
+		cwd, local = ps.sel.Pane.Cwd, !ps.sel.far()
 	}
-	home := hdcHome()
+	home := ps.sel.home()
 	all := a.hdcChangedAll[key]
 	shown := files
 	if !all && len(files) > hdcChangedFold+1 {
 		shown = files[:hdcChangedFold]
 	}
-	ui.Column(c.Key("hdc-changed")).FillWidth().MaxWidth(760).Margin(-6.5, 0, 0, 0).Radius(10).Border(1, p.Border.Alpha(.7)).Clip().Children(func() {
-		for i, f := range shown {
+	replyList(c.Key("hdc-changed")).Margin(chatTight-chatBlock, -replyRowOut, 0, -replyRowOut).Children(func() {
+		row := func(i int, f *hdcChangedFile) {
 			fkey := key + "|" + f.path
 			open := a.hdcChangedFlip[fkey] // folded until clicked
 			rel := hdcRelPath(f.path, cwd)
@@ -307,13 +353,12 @@ func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 				}
 			}
 			ui.Column(c.Key(i)).FillWidth().Children(func() {
-				row := ui.Row(c.Key("row")).FillWidth().Height(28).Padding(0, 6.5, 0, 0).AlignItems(ui.Center)
-				hovered := row.Hovered()
-				if hovered {
+				row := ui.Row(c.Key("row")).AlignSelf(ui.Start).MaxWidthPercent(100).MinWidth(0).Height(28).Padding(0, 6.5, 0, 0).Radius(radiusMd).AlignItems(ui.Center)
+				if row.Hovered() {
 					row.Background(rowHover(p))
 				}
 				row.Children(func() {
-					t := ui.ButtonBase(c.Key("toggle")).Grow(1).MinWidth(0).FillHeight().Padding(0, 0, 0, 9.75).Gap(6.5).AlignItems(ui.Center).Justify(ui.Start).Label(base)
+					t := ui.ButtonBase(c.Key("toggle")).Shrink(1).MinWidth(0).FillHeight().Padding(0, 0, 0, replyRowOut).Gap(6.5).AlignItems(ui.Center).Justify(ui.Start).Label(base)
 					if t.Clicked() {
 						if a.hdcChangedFlip == nil {
 							a.hdcChangedFlip = map[string]bool{}
@@ -321,12 +366,8 @@ func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 						a.hdcChangedFlip[fkey] = !a.hdcChangedFlip[fkey]
 					}
 					t.Children(func() {
-						ic := luChevronRight
-						if open {
-							ic = luChevronDown
-						}
-						ui.Icon(c, ic).Size(11.375, 11.375).TextColor(p.MutedForeground).Shrink(0)
-						ui.Row(c).Grow(1).MinWidth(0).Gap(6.5).AlignItems(ui.Baseline).Children(func() {
+						foldTurn(c, ui.Icon(c, luChevronRight).Size(11.375, 11.375).TextColor(p.MutedForeground).Shrink(0), open, 0, 90)
+						ui.Row(c).Shrink(1).MinWidth(0).Gap(6.5).AlignItems(ui.Baseline).Children(func() {
 							ui.Text(c, base).FontSize(textXs).LineHeight(lhXs).TextColor(p.Foreground).SingleLine().Shrink(0).TextAlign(ui.Start)
 							if dir != "" {
 								ui.Text(c, strings.TrimSuffix(dir, "/")).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).SingleLine().Ellipsis("…").MinWidth(0).TextAlign(ui.Start)
@@ -344,17 +385,25 @@ func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 						}
 					}
 				})
-				if open {
-					ui.Column(c.Key("diffs")).FillWidth().Gap(6.5).Padding(1.625, 9.75, 6.5, 9.75).Children(func() {
-						for j, ch := range f.changes {
-							a.w6DiffView(c, p, fkey+"#"+strconv.Itoa(j), ch.old, ch.new, f.path, 1, true)
-						}
+				foldBody(c, "diffs", open, foldOpts{}, func(in ui.Element, _ bool) {
+					in.Gap(6.5).Padding(1.625, replyRowOut, 6.5, replyRowOut).Children(func() {
+						a.w6DiffChanges(c, p, fkey, f.changes, w6DiffOpts{path: f.path, bare: true, done: true, rows: diffListRows})
 					})
-				}
+				})
 			})
 		}
-		if len(shown) < len(files) {
-			more := ui.Row(c.Key("more")).Height(26).Padding(0, 9.75).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		foldPart(c, "files", len(shown) == len(files), 0, func(whole, _ bool) {
+			rows := shown
+			if whole {
+				rows = files
+			}
+			for i := range rows {
+				row(i, &rows[i])
+			}
+			if whole {
+				return
+			}
+			more := ui.Row(c.Key("more")).AlignSelf(ui.Start).Height(26).Padding(0, replyRowOut, 0, replyRowOut+17.875).Radius(radiusMd).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			if more.Hovered() {
 				more.Background(rowHover(p))
 			}
@@ -367,6 +416,6 @@ func (a *App) hdcChangedCard(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, id 
 			more.Children(func() {
 				ui.Text(c, i18n.T("herdr.chat.moreFiles", "{{count}} more", "count", strconv.Itoa(len(files)-len(shown)))).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground)
 			})
-		}
+		})
 	})
 }

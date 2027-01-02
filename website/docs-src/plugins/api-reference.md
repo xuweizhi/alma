@@ -379,6 +379,12 @@ Prefer the explicit `outputSafetyMode` field for new plugins.
 
 ---
 
+### Reading the chat database {#reading-the-chat-database}
+
+Prefer the Chat API above. A plugin that needs SQL may open `chat_threads.db` with Node's own `node:sqlite`: Alma answers it through the connection it already has, so nothing else changes in your code. Open it with `readOnly: true`.
+
+Don't open that file any other way inside Alma: not with a copy of `better-sqlite3` or `sqlite3` your plugin brings (Alma refuses it), not from a `worker_threads` worker, and not by reading or copying the file itself. Closing it there drops Alma's locks on the database, and messages can be lost. Use a separate process for those.
+
 ## Channels API
 
 Carry the chats of a network Alma doesn't connect itself (QQ, IRC, your company's

@@ -7,13 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yetone/alma/desktop-native/internal/api"
 )
 
 // What this computer already has is one click away in Settings too, not only
 // on the first run's card, which is gone once any provider is set up.
 func TestProvidersUseWhatIsHere(t *testing.T) {
 	prev := frQsProbe
-	frQsProbe = func() []string { return []string{"claude-code-acp", "codex-acp"} }
+	frQsProbe = func(*api.Client) []string { return []string{"claude-code-acp", "codex-acp"} }
 	t.Cleanup(func() { frQsProbe = prev })
 	var mu sync.Mutex
 	list := []map[string]any{{"id": "claude-code-acp", "name": "Claude Code (ACP)", "type": "acp", "enabled": true, "models": []string{"sonnet"}}}

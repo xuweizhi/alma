@@ -528,6 +528,7 @@ func collectHerdrSmartSessions(rt *herdr.Runtime) smartclassify.CollectFunc {
 				ID:        ti.id,
 				Title:     title,
 				Workspace: ws,
+				Folder:    ti.cwd,
 				Agent:     ti.agent,
 				Snippet:   strings.Join(snippetParts, " — "),
 				UpdatedAt: ti.lastActive,

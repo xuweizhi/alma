@@ -47,18 +47,16 @@ func TestNoModelGuidanceNoProviders(t *testing.T) {
 	}
 }
 
-// A provider exists but no model is enabled: the same guidance points at
-// Settings instead of showing nothing.
+// A provider exists but no model is enabled: the same card says so and
+// offers that provider, and Settings.
 func TestNoModelGuidanceProvidersNoModels(t *testing.T) {
 	a := noModelApp(nil, false)
+	a.cv.provList = []api.Provider{{ID: "p", Name: "P", Type: "openai", Enabled: true}}
 	a.current = ""
 	tt := ui.NewTester(a.View, 1280, 820)
 	tt.Frame()
 	if !tt.HasText("No models are enabled") {
 		t.Fatalf("no enable-models guidance: %v", tt.Texts())
-	}
-	if !tt.HasText("Enable at least one model in Settings to start chatting.") {
-		t.Fatalf("enable-models body missing: %v", tt.Texts())
 	}
 	if !tt.HasText("Enable models in Settings") {
 		t.Fatalf("enable-models action missing: %v", tt.Texts())

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -112,8 +113,8 @@ func TestHdsModeChoice(t *testing.T) {
 }
 
 // Herdr only: the toggle has no Alma tab. With Remote Desktop's side shown
-// it is Herdr and Desktop; on Herdr's with only this computer there is
-// nothing to switch to, so no toggle.
+// it is Herdr and Desktop; on Herdr's with only this computer there is the
+// inbox beside it, and without that nothing to switch to, so no toggle.
 func TestHdsHerdrOnlyToggle(t *testing.T) {
 	hdsNoOtherComputer(t)
 	t.Setenv("ALMA_NATIVE_PREFS", t.TempDir()+"/ui-prefs.json")
@@ -138,6 +139,15 @@ func TestHdsHerdrOnlyToggle(t *testing.T) {
 		}
 	}
 	a.navigate("/agents")
+	for range 4 {
+		tt.Frame()
+	}
+	for _, s := range []string{"Inbox", "Herdr"} {
+		if _, ok := tt.Find(s); !ok {
+			t.Errorf("no %s tab; texts %v", s, tt.Texts())
+		}
+	}
+	a.settingsTree["general"].(map[string]any)["hiddenFeatures"] = []any{featInbox}
 	for range 4 {
 		tt.Frame()
 	}
@@ -197,6 +207,66 @@ func TestHdsHerdrOnlyRoutes(t *testing.T) {
 	tt.Frame()
 	if a.cvRoute() != "" {
 		t.Errorf("Alma and Herdr: the new chat went to %q", a.cvRoute())
+	}
+}
+
+// #1565: Remote Desktop hidden in Settings → General → Features to show takes
+// its tab out of the switcher, and ⌘⇧A no longer goes there; the tab stays
+// while that side is the one shown.
+func TestHdsRemoteDesktopHidden(t *testing.T) {
+	t.Setenv("ALMA_NATIVE_PREFS", t.TempDir()+"/ui-prefs.json")
+	a := New()
+	defer a.Close()
+	remote := herdr.NewRemoteHosts(herdr.RemoteHostsConfig{Hosts: func() (bool, []herdr.RemoteHost, error) {
+		return true, []herdr.RemoteHost{{ID: "mac2", Label: "Studio"}}, nil
+	}})
+	t.Cleanup(remote.Close)
+	a.hds.reg = herdr.NewRegistry("http://127.0.0.1:1", remote, hdsPrefs{})
+	a.hds.watched = map[string]bool{}
+	a.hds.reg.Refresh()
+	general := map[string]any{"hiddenFeatures": []any{featInbox}}
+	a.settingsTree = map[string]any{"general": general}
+	tt := ui.NewTester(func(c *ui.Context) {
+		pl := a.palette(c)
+		a.hdsShortcuts(c)
+		ui.Column(c).Fill().Background(pl.Background).Children(func() { a.hdsToggle(c, pl, 8) })
+	}, 280, 60)
+	tabs := func(want ...string) {
+		t.Helper()
+		for range 4 {
+			tt.Frame()
+		}
+		for _, s := range []string{"Alma", "Herdr", "Desktop"} {
+			if _, ok := tt.Find(s); ok != slices.Contains(want, s) {
+				t.Errorf("tab %s: %v, want the tabs %v; texts %v", s, ok, want, tt.Texts())
+			}
+		}
+	}
+	a.navigate("/agents")
+	tabs("Alma", "Herdr", "Desktop")
+	general["hiddenFeatures"] = []any{featInbox, featDesktop}
+	tabs("Alma", "Herdr")
+	scr := herdr.ScreenRoute("mac2")
+	a.navigate(scr) // a computer's own menu, or its shortcut
+	tabs("Alma", "Herdr", "Desktop")
+	if a.cvRoute() != scr {
+		t.Fatalf("Remote Desktop went to %q", a.cvRoute())
+	}
+
+	general["almaEnabled"] = false
+	a.navigate("/agents")
+	tabs() // Herdr alone: nothing to switch between
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyA)
+	tt.Frame()
+	if r := a.cvRoute(); r != "/agents" {
+		t.Errorf("⌘⇧A went to the hidden side, %q", r)
+	}
+	general["hiddenFeatures"] = []any{featInbox}
+	tabs("Herdr", "Desktop")
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyA)
+	tt.Frame()
+	if r := a.cvRoute(); hdsSideOf(r) != hdsSideScreen {
+		t.Errorf("⌘⇧A went to %q, not Remote Desktop", r)
 	}
 }
 
@@ -293,9 +363,9 @@ func TestHdsHerdrOnlySettingsButton(t *testing.T) {
 	}
 }
 
-// Alma only, with the capsule background on and only this computer: no
-// tab to switch to, so nothing is drawn — the capsule around no tabs was a
-// bare line under the drag strip (Discord: Wakkana).
+// Alma only, with the capsule background on, only this computer and the
+// inbox left out: no tab to switch to, so nothing is drawn — the capsule
+// around no tabs was a bare line under the drag strip (Discord: Wakkana).
 func TestHdsAlmaOnlyDrawsNoEmptyCapsule(t *testing.T) {
 	hdsNoOtherComputer(t)
 	t.Setenv("ALMA_NATIVE_PREFS", t.TempDir()+"/ui-prefs.json")
@@ -303,7 +373,7 @@ func TestHdsAlmaOnlyDrawsNoEmptyCapsule(t *testing.T) {
 	defer a.Close()
 	a.hds.reg = herdr.NewRegistry("http://127.0.0.1:1", hdmRemote(), hdsPrefs{})
 	a.settingsTree = map[string]any{
-		"general": map[string]any{"herdrEnabled": false},
+		"general": map[string]any{"herdrEnabled": false, "hiddenFeatures": []any{featInbox}},
 		"ui":      map[string]any{"sidebarSwitcherTrack": true},
 	}
 	if !a.hdsTrackOn() {

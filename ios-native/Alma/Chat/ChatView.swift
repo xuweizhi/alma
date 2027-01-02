@@ -77,6 +77,8 @@ struct ChatView: View {
     @State private var legionShown = false
     @State private var handOffShown = false
     @State private var scheduleShown = false
+    /// Why a bot's new topic couldn't be started.
+    @State private var topicError: String?
     @State private var export = ThreadExportDoor()
     /// The side chat over this one (SideChatPage).
     @State private var sideDoor = SideChatDoor()
@@ -133,8 +135,11 @@ struct ChatView: View {
     /// A bot room or a bot's own chat draws as a messenger (BotIMStream):
     /// plain bubbles, no work log. Every other chat keeps the agent look.
     private var botIM: BotIMKind? { personalChat ? nil : app.bots.imKind(for: model.threadId) }
-    /// The bot whose own chat this is: its face and name are the title.
+    /// The bot this chat is with: its face is before the title.
     private var dmBot: BotProfile? { personalChat ? nil : app.bots.dmBot(for: model.threadId) }
+    /// One of the bot's topics, which goes by a title of its own; the main
+    /// chat goes by the bot's name.
+    private var isTopic: Bool { dmBot.map { $0.dmThreadId != model.threadId } ?? false }
     /// A quick question beside this chat: not from Alma's own conversation,
     /// a bot's, or a chat that is a side chat itself.
     private var offersSide: Bool { !personalChat && botIM == nil && model.side == nil && app.settings.shows(.sideChat) }
@@ -148,7 +153,7 @@ struct ChatView: View {
             Task { await model.allowCommands(on) }
         })
     }
-    private var chatTitle: String { dmBot?.name ?? ChatThread.displayTitle(model.title) }
+    private var chatTitle: String { (isTopic ? nil : dmBot?.name) ?? ChatThread.displayTitle(model.title) }
     /// Beside the back button on a phone: a dot and how many other chats
     /// finished a reply since they were last read (New Replies), so work
     /// done elsewhere shows from inside a chat (Discord: Been). Tapping it
@@ -200,8 +205,12 @@ struct ChatView: View {
 
     /// The chat's own actions: held on the title, and in the composer's More.
     @ViewBuilder private func chatMenu(model showsModel: Bool) -> some View {
-        // A bot's chat goes by the bot's name, changed on the bot's page.
-        if dmBot == nil {
+        if let bot = dmBot {
+            BotSwitchMenu(bot: bot, current: model.threadId) { topicError = $0 }
+            Divider()
+        }
+        // A bot's main chat goes by the bot's name, changed on its page.
+        if dmBot == nil || isTopic {
             Button { rename.begin(model.threadId, title: model.title) } label: { Label("Rename", systemImage: "pencil") }
                 .disabled(!app.status.isOnline || model.thread == nil)
         }
@@ -278,7 +287,11 @@ struct ChatView: View {
     private func composerMoreItems() -> [AttachMenuItem] {
         let online = app.status.isOnline
         var items: [AttachMenuItem] = []
-        if dmBot == nil {
+        if let bot = dmBot {
+            items += app.botChatItems(bot, current: model.threadId) { topicError = $0 }
+        }
+        let own = items.count
+        if dmBot == nil || isTopic {
             items.append(AttachMenuItem(title: String(localized: "Rename"), image: "pencil", disabled: !online || model.thread == nil) {
                 rename.begin(model.threadId, title: model.title)
             })
@@ -288,6 +301,7 @@ struct ChatView: View {
             Haptics.impact(.light)
             Task { await model.dedupeReplies() }
         })
+        if own > 0 { items[own].startsGroup = true }
         if model.tail.count == 0 {
             let current = projectChoice.wrappedValue
             let choices = projectChoices.map { ws in
@@ -498,7 +512,8 @@ struct ChatView: View {
     /// Float the Mac's screen over the chat while the agent works the desktop.
     private var showsScreenPIP: Bool {
         if DevFlags.screenPIP { return true }
-        return agentOnScreen && !screenPIPDismissed && !showWorkspace
+        // Floating in the system's Picture in Picture it is in sight already.
+        return agentOnScreen && !screenPIPDismissed && !showWorkspace && !SystemPiP.shared.floats(model.workspace.screen)
     }
 
     /// The agent is in the Mac's sidebar browser right now: its newest tool
@@ -525,7 +540,7 @@ struct ChatView: View {
 
     /// The list's row key of message `id`: what a scroll to it targets
     /// (rows are keyed by send, RowKeys).
-    private func rowKey(_ id: String) -> String { RowKeys.key(of: id, in: model.messages) }
+    private func rowKey(_ id: String) -> String { RowKeys.key(of: id, in: model.shown) }
 
     /// The marker `AssistantRow` puts where a reply's answer begins (the
     /// first text after its last thinking or tool row).
@@ -692,7 +707,7 @@ struct ChatView: View {
             messageCount: model.tail.count,
             earlierCount: model.earlierCount,
             allTurns: model.earlierCount > 0 ? model.allTurns : nil,
-            messages: { [model] in model.messages }
+            messages: { [model] in model.shown }
         )
         let firstLoadedUserId = railData.firstLoadedUserId
         let marks = railData.marks
@@ -743,7 +758,7 @@ struct ChatView: View {
                 touchRipples: touchRipples,
                 stillWater: stillWater,
                 onLoadEarlier: {
-                    Task { _ = await model.loadEarlier() }
+                    await model.loadEarlier() > 0
                 },
                 onFollowChanged: { now in
                     if follow != now { withAnimation(Motion.snappy) { follow = now } }
@@ -796,7 +811,7 @@ struct ChatView: View {
                                     .buttonStyle(.bordered)
                             }
                         } else {
-                            LoadingHint(status: app.status)
+                            LoadingHint(status: app.status, trouble: app.trouble)
                         }
                     } else {
                         EmptyThreadHint()
@@ -835,7 +850,7 @@ struct ChatView: View {
         }
         .modifier(ToolModeRefresh(id: model.isSideDraft ? nil : toolModeKey))
         .task(id: landingKey) {
-            guard model.loaded, !model.messages.isEmpty else { return }
+            guard model.loaded, !model.shown.isEmpty else { return }
             let fromNotification = app.landOnAnswerThreadId == model.threadId
             if fromNotification, !model.isFresh(since: app.landOnAnswerAskedAt) { return }
             guard fromNotification || !landingChecked else { return }
@@ -845,12 +860,12 @@ struct ChatView: View {
             guard !Task.isCancelled else { return }
             if app.landOnAnswerThreadId == model.threadId { app.landOnAnswerThreadId = nil }
             if !fromNotification, (listController.userInteracted || dragging || !follow) { return }
-            if !model.isGenerating, let last = model.messages.last, last.role == .assistant {
+            if !model.isGenerating, let last = model.shown.last, last.role == .assistant {
                 listController.landOnAnswer(messageId: last.id, sendKey: rowKey(last.id))
             }
         }
         .onChange(of: model.jumpRequest) { _, request in
-            guard let request, model.messages.contains(where: { $0.id == request.messageId }) else { return }
+            guard let request, model.shown.contains(where: { $0.id == request.messageId }) else { return }
             markedRow = nil
             citeMark = nil
             listController.jump(
@@ -933,6 +948,9 @@ struct ChatView: View {
         .cut()
         .leadLinks(lead, context: leadContext, allowsLeadMode: true, sheetShown: $leadShown)
         .leadHandOff(context: leadContext, isPresented: $handOffShown)
+        .alert("Couldn't start a new chat", isPresented: Binding(get: { topicError != nil }, set: { if !$0 { topicError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(topicError ?? "") }
         .apartSheet(isPresented: $scheduleShown, size: .half) {
             ScheduledSendSheet(current: model.thread?.scheduledSend, schedule: { text, at in
                 await app.setScheduledSend(model.threadId, text: text, at: at)
@@ -943,6 +961,8 @@ struct ChatView: View {
         .threadExport(export)
         .legion(legion, context: personalChat ? nil : LegionContext.alma(model.threadId), sheetShown: $legionShown)
         .cut()
+        // Alma's own conversation has her at the top, no title on glass.
+        .topVeil(Theme.Personal.page, on: !personalChat)
         .bottomBand(page: Theme.Personal.page) {
             VStack(spacing: 8) {
                 // The squad this chat is in, over the composer; it says
@@ -974,7 +994,7 @@ struct ChatView: View {
                 if model.isGenerating, !botSpeakers.isEmpty {
                     BotSpeakingCapsule(
                         speakers: botSpeakers,
-                        startedAt: TurnStatusCapsules.turnStart(model.messages)
+                        startedAt: TurnStatusCapsules.turnStart(model.shown)
                     )
                     .transition(.opacity)
                 }
@@ -1051,7 +1071,7 @@ struct ChatView: View {
         .environment(lightbox)
         .onAppear { [model] in
             lightbox.gallery = {
-                model.messages
+                model.shown
                     .flatMap { MessagePicture.all(of: $0.parts.filter { $0.kind == .file }) }
                     .flatMap { ImageCache.shared.isMissing($0.url, scope: app.api?.scope) ? $0.parts : [$0.url] }
                     .filter { !$0.isEmpty }
@@ -1061,7 +1081,7 @@ struct ChatView: View {
         .environment(model.workspace)
         .environment(model.flight)
         .fullScreenCover(isPresented: $showScreenFull) {
-            ScreenFullView(live: model.workspace.screen) { showScreenFull = false }
+            ScreenLiveView(live: model.workspace.screen) { showScreenFull = false }
         }
         .fullScreenCover(item: $lightbox.item) { item in
             ImageLightboxView(item: item, dismiss: { lightbox.item = nil }, onEdit: applyImageEdit)
@@ -1140,7 +1160,7 @@ struct ChatView: View {
         .topBand {
             if headerInPage || app.bots.room(for: model.threadId) != nil {
                 VStack(spacing: 6) {
-                    if headerInPage { pageHeader }
+                    if headerInPage { pageHeader.headerFade(Theme.Personal.page) }
                     if let room = app.bots.room(for: model.threadId) {
                         BotRoomBannerView(room: room)
                     }
@@ -1512,8 +1532,10 @@ private struct NewRepliesButton: View {
         Button {
             Haptics.selection()
             if n == 1, let only = ids.first {
-                app.markReplySeen(only)
-                app.open(threadId: only)
+                app.openInInbox(ref: "alma:" + only, mac: nil) {
+                    app.markReplySeen(only)
+                    app.open(threadId: only)
+                }
             } else {
                 app.revealRepliesTick &+= 1
                 dismiss()
@@ -1549,11 +1571,16 @@ private struct TurnRailSync: ViewModifier {
 /// page that waits on a tunnel still being dialled must not look hung.
 struct LoadingHint: View {
     let status: ConnectionStatus
+    var trouble: LinkTrouble?
 
     var body: some View {
         VStack(spacing: 10) {
-            ProgressView()
+            if status == .online || trouble == nil { ProgressView() }
             switch status {
+            case .connecting where trouble != nil, .offline where trouble != nil:
+                // The note above says what is wrong.
+                Text(trouble == .phoneOffline ? "Loads once this phone is online again" : "Loads once the computer is back online")
+                    .font(.footnote).foregroundStyle(.secondary)
             case .connecting:
                 Text("Connecting to your computer…").font(.footnote).foregroundStyle(.secondary)
             case .offline(let msg):
@@ -1660,12 +1687,35 @@ struct StoppedSteersRow: View {
     }
 }
 
+/// The error row for a reply that was cut off and whose error this phone
+/// never heard (CutReply.swift).
+struct CutReplyRow: View {
+    let cut: CutReply
+    let model: ThreadModel
+
+    var body: some View {
+        switch cut {
+        case .goOn:
+            ErrorRow(text: String(localized: "Reply interrupted"), action: "Continue") {
+                Haptics.selection()
+                Task { await model.send(text: String(localized: "Continue"), files: []) }
+            }
+        case .again:
+            ErrorRow(text: String(localized: "Reply interrupted")) { Task { await model.retryLast() } }
+        case .roomTurn:
+            ErrorRow(text: String(localized: "Reply interrupted"), retry: nil)
+        }
+    }
+}
+
 struct ErrorRow: View {
     let text: String
     /// An unsent message: back into the composer, or dropped.
     var edit: (() -> Void)? = nil
     var delete: (() -> Void)? = nil
-    let retry: () -> Void
+    var action: LocalizedStringKey = "Retry"
+    /// Nil where there is nothing to run again.
+    let retry: (() -> Void)?
     @State private var confirmingDelete = false
     @State private var detailsOpen = false
     @State private var copied = false
@@ -1721,7 +1771,7 @@ struct ErrorRow: View {
                             .foregroundStyle(Theme.Text.destructive)
                             .accessibilityLabel("Delete")
                     }
-                    Button("Retry", action: retry)
+                    if let retry { Button(action, action: retry) }
                 }
                 .font(.subheadline.weight(.semibold))
                 .buttonStyle(.borderless)
@@ -1964,6 +2014,6 @@ struct ChatListFeed<List: View>: View {
     @ViewBuilder let list: (_ messages: [ChatMessage], _ streamTick: Int) -> List
 
     var body: some View {
-        list(model.messages, model.streamTick)
+        list(model.shown, model.streamTick)
     }
 }

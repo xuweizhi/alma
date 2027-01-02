@@ -82,7 +82,7 @@ func TestSettingsBotsDeleteFromRow(t *testing.T) {
 	if err := sh.tt.RightClick("Writer  @writer"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := sh.tt.Menu(), []string{"Open 1:1 DM", "Edit", "-", "Delete bot…"}; !slices.Equal(got, want) {
+	if got, want := sh.tt.Menu(), []string{"Open 1:1 DM", "Edit", "Turn off", "-", "Delete bot…"}; !slices.Equal(got, want) {
 		t.Fatalf("custom bot menu = %q, want %q", got, want)
 	}
 	if err := sh.tt.ChooseMenuItem("Delete bot…"); err != nil {

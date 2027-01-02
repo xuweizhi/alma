@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -876,5 +877,72 @@ func TestCardPreviewPagesSetOpaqueOriginSandboxCSP(t *testing.T) {
 	badReq.Host = "127.0.0.1:23001; script-src 'unsafe-eval'"
 	if got := sanitizeCardOrigin(badReq, 23001); got != "" {
 		t.Fatalf("crafted Host was not rejected: %q", got)
+	}
+}
+
+// A page an agent on another of hc's machines sent has its pictures there;
+// reading them off this computer's disk was a 404 for each (postmortem 900).
+func TestHerdrAssetOfAnotherMachine(t *testing.T) {
+	var served []string
+	svc := &Service{
+		DataDir: t.TempDir(),
+		VerifyHerdrSent: func(context.Context, string, string) (string, error) {
+			return "", errors.New("looked for on this computer")
+		},
+		HerdrSentFar: func(_ context.Context, pane, rawPath string) (string, func(http.ResponseWriter, *http.Request, string), error) {
+			switch {
+			case pane != "hc:studio/w1:p1":
+				return "", nil, nil
+			case rawPath != "/Users/x/out/cmp.html":
+				return "", nil, errors.New("not a file this pane's agent sent")
+			}
+			return rawPath, func(w http.ResponseWriter, _ *http.Request, file string) {
+				served = append(served, file)
+				_, _ = w.Write([]byte("PNG"))
+			}, nil
+		},
+	}
+	defer svc.Close()
+	reg := router.New("")
+	svc.Register(reg)
+
+	get := func(pane, page, ref string) *httptest.ResponseRecorder {
+		t.Helper()
+		w, err := routetest.Do(t, reg, http.MethodGet, "/api/cards/herdr/asset?pane="+url.QueryEscape(pane)+
+			"&path="+url.QueryEscape(page)+"&ref="+url.QueryEscape(ref), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	const pane, page = "hc:studio/w1:p1", "/Users/x/out/cmp.html"
+	for ref, file := range map[string]string{
+		"/Users/x/out/a b.png":         "/Users/x/out/a b.png",
+		"/Users/x/out/img/../b.SVG":    "/Users/x/out/b.SVG",
+		"/private/tmp/shots/three.jpg": "/private/tmp/shots/three.jpg",
+	} {
+		served = nil
+		w := get(pane, page, ref)
+		if w.Code != 200 || len(served) != 1 || served[0] != file || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %d, served %q", ref, w.Code, served)
+		}
+		if svg := strings.HasSuffix(file, ".SVG"); svg != strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") {
+			t.Errorf("%s: CSP %q", ref, w.Header().Get("Content-Security-Policy"))
+		}
+	}
+	served = nil
+	for _, ref := range []string{"/Users/x/other/a.png", "/Users/x/out/../a.png", "/Users/x/out/key.pem", "/Users/x/out/.ssh/a.png", "/etc/a.png", "a.png", "/Users/x/outside/a.png"} {
+		if w := get(pane, page, ref); w.Code != 403 {
+			t.Errorf("%s: %d", ref, w.Code)
+		}
+	}
+	if w := get(pane, "/Users/x/out/other.html", "/Users/x/out/a.png"); w.Code != 404 {
+		t.Errorf("a page that was not sent: %d", w.Code)
+	}
+	if w := get("hc:w1:p1", page, "/Users/x/out/a.png"); w.Code != 404 || !strings.Contains(w.Body.String(), "looked for on this computer") {
+		t.Errorf("a pane of this computer: %d %s", w.Code, w.Body.String())
+	}
+	if len(served) != 0 {
+		t.Errorf("served %q", served)
 	}
 }

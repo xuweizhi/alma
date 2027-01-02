@@ -205,6 +205,47 @@ func (a *App) bdFetchVerifyPresets(st *bdState, f *bdForm, dir, boardID string) 
 	}()
 }
 
+func (a *App) bdProbeVerifyWithAI(st *bdState, f *bdForm, dir, boardID, cardTitle, cardBody string) {
+	if f.verifyProbeBusy || a.bdBackend(st) == nil {
+		return
+	}
+	f.verifyProbeBusy = true
+	f.verifyProbeErr = ""
+	body := map[string]any{
+		"dir":     dir,
+		"boardId": boardID,
+		"goal":    strings.TrimSpace(f.verifyGoal),
+		"title":   cardTitle,
+		"body":    cardBody,
+		"dryRun":  true,
+	}
+	go func() {
+		var out struct {
+			Verify           bdVerifySpec     `json:"verify"`
+			Presets          []bdVerifyPreset `json:"presets"`
+			Source           string           `json:"source"`
+			DryRunRan        bool             `json:"dryRunRan"`
+			DryRunExit       int              `json:"dryRunExit"`
+			DryRunDurationMs int64            `json:"dryRunDurationMs"`
+		}
+		err := a.bdCall(st, http.MethodPost, "/api/boards/detect-verify", body, &out)
+		a.update(func() {
+			f.verifyProbeBusy = false
+			if err != nil {
+				f.verifyProbeErr = err.Error()
+				return
+			}
+			if len(out.Presets) > 0 {
+				f.verifyPresets = out.Presets
+			}
+			f.verifyProbeCmd = out.Verify.Command
+			f.verifyProbeSummary = out.Verify.AutoSummary
+			f.verifyProbeDurMs = out.DryRunDurationMs
+			f.verifyProbeExit = out.DryRunExit
+		})
+	}()
+}
+
 func (a *App) bdOpenCardRuns(st *bdState, cardID string) {
 	st.view = "runs"
 	st.runCardID = cardID
@@ -373,6 +414,15 @@ func (a *App) bdLandCardRun(st *bdState, cardID, trackID, strategy string) {
 
 // ── Runs View UI ────────────────────────────────────────────────────
 
+// bdRunLook is the status a run is drawn with. One whose repository no longer
+// passes after the landing asks for a look, though the run itself is over.
+func bdRunLook(status, landedCheck string) string {
+	if landedCheck == "failed" {
+		return "needs_you"
+	}
+	return status
+}
+
 func bdFormatMetricVal(v float64, unit string) string {
 	s := strconv.FormatFloat(v, 'f', -1, 64)
 	if math.Abs(v) < 100 && math.Abs(v-math.Round(v)) > 1e-6 {
@@ -395,7 +445,7 @@ func bdAttemptVisible(attempts []bdAttemptRecord, replay bool, replayIdx int) []
 	return attempts[:replayIdx]
 }
 
-// bdRunsView renders the native Runs / 脉络 view with spacious 2-zone layout.
+// bdRunsView renders the native Runs view with spacious 2-zone layout.
 func (a *App) bdRunsView(c *ui.Context, p *theme.Palette, pageW float32) {
 	st := a.bdSt()
 	scroll := ui.Scroll(c.Key("bd-runs-root")).Grow(1).MinHeight(0).FillWidth()
@@ -467,7 +517,7 @@ func (a *App) bdRunsStripSelector(c *ui.Context, p *theme.Palette, st *bdState, 
 				fg = p.Foreground
 			}
 			b.Children(func() {
-				switch rs.Status {
+				switch bdRunLook(rs.Status, rs.LandedCheck) {
 				case "running":
 					hdsWorking(c, bdKeptColor(p), 9)
 				case "needs_you":
@@ -496,12 +546,12 @@ func (a *App) bdRunsEmpty(c *ui.Context, p *theme.Palette, st *bdState) {
 		AlignItems(ui.Center).Justify(ui.Center).Gap(10).Children(func() {
 		ui.Icon(c, bdIRuns).Size(22, 22).TextColor(p.MutedForeground.Alpha(0.65))
 		ui.Text(c, i18n.T("board.runs.emptyTitle", "No Autopilot runs yet")).FontSize(14).FontWeight(500).TextColor(p.Foreground)
-		ui.Text(c, i18n.T("board.runs.emptyDesc", "Attach a verification command to the board or a card to run unattended keep-or-revert iterations.")).
+		ui.Text(c, i18n.T("board.runs.emptyDesc", "Start Autopilot on any card — AI will automatically choose and verify the right check for your project.")).
 			FontSize(textSm).LineHeight(lhSm).TextColor(p.MutedForeground).MaxWidth(420).TextAlign(ui.Center)
 		ui.Row(c).Gap(8).Margin(6, 0, 0, 0).Children(func() {
-			if g4Btn(c.Key("bd-runs-cfg"), p, g4B{v: g4Outline, sm: true, icon: bdISettings, iconSize: 12, label: i18n.T("board.runs.configure", "Configure verification")}).Clicked() {
+			if g4Btn(c.Key("bd-runs-cfg"), p, g4B{v: g4Outline, sm: true, icon: bdISettings, iconSize: 12, label: i18n.T("board.runs.configure", "Autopilot settings")}).Clicked() {
 				a.bdOpenSettings()
-				st.form.adv = true
+				st.form.tab = "autopilot"
 			}
 			if g4Btn(c.Key("bd-runs-back"), p, g4B{v: g4Ghost, sm: true, label: i18n.T("board.view.board", "Board")}).Clicked() {
 				st.view = "board"
@@ -518,7 +568,7 @@ func (a *App) bdRunsHeroCard(c *ui.Context, p *theme.Palette, st *bdState, run *
 		}
 	}
 	stLabel, stCol := i18n.T("board.runs.status."+run.Status, run.Status), p.MutedForeground
-	switch run.Status {
+	switch bdRunLook(run.Status, run.LandedCheck) {
 	case "running":
 		stLabel = i18n.T("board.runs.status.running", "Running")
 		stCol = bdKeptColor(p)
@@ -555,7 +605,10 @@ func (a *App) bdRunsHeroCard(c *ui.Context, p *theme.Palette, st *bdState, run *
 			ui.Text(c, title).FontSize(15).LineHeight(1.3).FontWeight(600).TextColor(p.Foreground).MaxLines(1).Ellipsis("…").MinWidth(120).Shrink(1)
 
 			if run.Verify.Command != "" {
-				ui.Box(c).Height(22).Padding(0, 8).Radius(6).Background(p.CodeBlockBg).Border(1, p.CodeBlockEdge).AlignItems(ui.Center).Justify(ui.Center).Shrink(1).MinWidth(0).Children(func() {
+				ui.Row(c).Height(22).Padding(0, 8).Radius(6).Background(p.CodeBlockBg).Border(1, p.CodeBlockEdge).AlignItems(ui.Center).Gap(5).Shrink(1).MinWidth(0).Children(func() {
+					if run.Verify.AutoGenerated {
+						ui.Text(c, i18n.T("board.verify.autoBadge", "AI Auto")).FontSize(10).FontWeight(600).TextColor(p.Foreground.Alpha(.72)).NoWrap()
+					}
 					ui.Text(c, run.Verify.Command).Font(theme.FontMono).FontSize(10.5).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").MaxWidth(260)
 				})
 			}
@@ -1563,8 +1616,13 @@ func (a *App) bdOverviewView(c *ui.Context, p *theme.Palette) {
 func bdFillVerifyForm(f *bdForm, v *bdVerifySpec, pol *bdAutopilotPolicy, wtBase, wtMode string) {
 	f.worktreeBase = wtBase
 	f.worktreeMode = wtMode
+	f.verifyMode = "auto"
 	if v != nil {
+		f.verifyGoal = v.Goal
 		f.verifyCmd = v.Command
+		if strings.TrimSpace(v.Command) != "" && !v.AutoGenerated {
+			f.verifyMode = "custom"
+		}
 		f.frozenPaths = strings.Join(v.FrozenPaths, ", ")
 		f.simplicityBias = v.SimplicityBias
 		f.reviewGate = v.ReviewGate != nil && v.ReviewGate.Enabled
@@ -1593,18 +1651,24 @@ func bdFillVerifyForm(f *bdForm, v *bdVerifySpec, pol *bdAutopilotPolicy, wtBase
 		if pol.MaxWallMinutes > 0 {
 			f.maxWallMin = strconv.Itoa(pol.MaxWallMinutes)
 		}
-		if pol.MaxCostUSD > 0 {
-			f.maxCostUSD = strconv.FormatFloat(pol.MaxCostUSD, 'f', -1, 64)
+		if pol.MaxCostUSD != 0 { // below 0 is "no limit", 0 in the form
+			f.maxCostUSD = strconv.FormatFloat(max(0, pol.MaxCostUSD), 'f', -1, 64)
 		}
 	}
 }
 
 func bdFormVerifySpec(f *bdForm) *bdVerifySpec {
+	goal := strings.TrimSpace(f.verifyGoal)
 	cmd := strings.TrimSpace(f.verifyCmd)
-	if cmd == "" {
+	if f.verifyMode == "auto" {
+		cmd = ""
+	}
+	hasExtra := goal != "" || f.reviewGate || strings.TrimSpace(f.frozenPaths) != "" || strings.TrimSpace(f.metricName) != "" || f.simplicityBias
+	if cmd == "" && !hasExtra {
 		return nil
 	}
 	v := &bdVerifySpec{
+		Goal:           goal,
 		Command:        cmd,
 		SimplicityBias: f.simplicityBias,
 	}
@@ -1643,11 +1707,11 @@ func bdFormVerifySpec(f *bdForm) *bdVerifySpec {
 }
 
 func bdFormAutopilotPolicy(f *bdForm) *bdAutopilotPolicy {
-	if !f.autopilotOn && strings.TrimSpace(f.verifyCmd) == "" {
-		return nil
-	}
 	if !f.autopilotOn {
-		return &bdAutopilotPolicy{Enabled: false}
+		if strings.TrimSpace(f.verifyCmd) != "" || f.keepOrRevert || f.tracksCount > 1 {
+			return &bdAutopilotPolicy{Enabled: false}
+		}
+		return nil
 	}
 	pol := &bdAutopilotPolicy{
 		Enabled:  true,
@@ -1668,23 +1732,82 @@ func bdFormAutopilotPolicy(f *bdForm) *bdAutopilotPolicy {
 	if n, err := strconv.Atoi(strings.TrimSpace(f.maxWallMin)); err == nil && n > 0 {
 		pol.MaxWallMinutes = n
 	}
-	if v, err := strconv.ParseFloat(strings.TrimSpace(f.maxCostUSD), 64); err == nil && v > 0 {
+	cost := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(f.maxCostUSD), "$"))
+	if v, err := strconv.ParseFloat(cost, 64); err == nil && v > 0 && !math.IsInf(v, 0) {
 		pol.MaxCostUSD = v
+	} else if err == nil && v == 0 {
+		pol.MaxCostUSD = -1
 	}
 	return pol
 }
 
 // bdVerifyAutopilotGroups renders standard Alma Settings sGroup / sRow cards
-// for Deterministic Verification and Autopilot Policy (used in Board Settings
-// Autopilot tab and Card Details Advanced).
+// for Auto Verification (AI-driven by default, optional custom override) and
+// Autopilot Policy (used in Board Settings Autopilot tab and Card Details).
 func (a *App) bdVerifyAutopilotGroups(c *ui.Context, p *theme.Palette, st *bdState, f *bdForm, keyPrefix string, dir, boardID string) {
 	a.bdFetchVerifyPresets(st, f, dir, boardID)
+	mode := f.verifyMode
+	if mode == "" {
+		if strings.TrimSpace(f.verifyCmd) != "" {
+			mode = "custom"
+		} else {
+			mode = "auto"
+		}
+		f.verifyMode = mode
+	}
 
-	sGroup(c, p, i18n.T("board.verify.groupTitle", "Deterministic verification"), func() {
+	sGroup(c, p, i18n.T("board.verify.groupTitle", "Auto verification"), func() {
 		sRowOf(c, p, sRowSpec{
-			title: i18n.T("board.verify.command", "Verification command"),
-			desc:  i18n.T("board.verify.commandDesc", "Executed directly by the host to judge each attempt"),
+			title: i18n.T("board.verify.mode", "Verification"),
+			desc: func() string {
+				if mode == "auto" {
+					return i18n.T("board.verify.autoDesc", "AI automatically chooses and dry-runs the right check for each task")
+				}
+				return i18n.T("board.verify.commandDesc", "Executed directly by the host to judge each attempt")
+			}(),
+			control: func() {
+				opts := []selOpt{
+					{value: "auto", label: i18n.T("board.verify.modeAuto", "AI Auto")},
+					{value: "custom", label: i18n.T("board.verify.modeCustom", "Custom")},
+				}
+				if next, ok := sSegmented(c, p, keyPrefix+"-vmode", mode, opts); ok {
+					f.verifyMode = next
+					if next == "auto" {
+						f.verifyCmd = ""
+					}
+				}
+			},
 			below: func() {
+				if mode == "auto" {
+					g3Input(c.Key(keyPrefix+"-verify-goal"), p, &f.verifyGoal, i18n.T("board.verify.goalPh", "Optional: describe in plain language what counts as passing"))
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Margin(4, 0, 0, 0).Children(func() {
+						if f.verifyProbeCmd != "" {
+							ui.Row(c).Grow(1).MinWidth(0).Height(26).Padding(0, 9).Radius(7).Background(p.CodeBlockBg).Border(1, p.CodeBlockEdge).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Box(c).Size(6, 6).Radius(3).Background(bdKeptColor(p)).Shrink(0)
+								ui.Text(c, f.verifyProbeCmd).Font(theme.FontMono).FontSize(11).TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Grow(1).MinWidth(0)
+								if f.verifyProbeDurMs > 0 {
+									ui.Text(c, fmt.Sprintf("%.1fs", float64(f.verifyProbeDurMs)/1000.0)).Font(theme.FontMono).FontSize(10).TextColor(p.MutedForeground).NoWrap()
+								}
+							})
+						} else if f.verifyProbeErr != "" {
+							ui.Text(c, f.verifyProbeErr).Grow(1).MinWidth(0).FontSize(11).TextColor(p.Destructive).MaxLines(1).Ellipsis("…")
+						} else if len(f.verifyPresets) > 0 {
+							ui.Row(c).Grow(1).MinWidth(0).Height(26).Padding(0, 9).Radius(7).Background(p.Foreground.Alpha(.03)).Border(1, p.Border).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, f.verifyPresets[0].Verify.Command).Font(theme.FontMono).FontSize(11).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…").Grow(1).MinWidth(0)
+							})
+						} else {
+							ui.Spacer(c).Grow(1)
+						}
+						if g4Btn(c.Key(keyPrefix+"-ai-probe"), p, g4B{
+							v: g4Outline, sm: true, spin: f.verifyProbeBusy,
+							label: i18n.T("board.verify.probeBtn", "Preview & test"),
+						}).Clicked() {
+							a.bdProbeVerifyWithAI(st, f, dir, boardID, f.name, f.body)
+						}
+					})
+					return
+				}
+
 				in := g3Input(c.Key(keyPrefix+"-verify-cmd"), p, &f.verifyCmd, i18n.T("board.verify.commandPh", "e.g. go test ./... or pnpm test"))
 				in.Font(theme.FontMono)
 				if len(f.verifyPresets) > 0 && strings.TrimSpace(f.verifyCmd) == "" {
@@ -1713,18 +1836,20 @@ func (a *App) bdVerifyAutopilotGroups(c *ui.Context, p *theme.Palette, st *bdSta
 				}
 			},
 		})
-		sRow(c, p, i18n.T("board.verify.metricShort", "Target metric"), i18n.T("board.verify.metricDesc", "Optional benchmark metric and goal"), func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				in1 := g3Input(c.Key(keyPrefix+"-m-name"), p, &f.metricName, "p99_ms")
-				in1.Font(theme.FontMono).Width(116)
-				in2 := g3Input(c.Key(keyPrefix+"-m-tgt"), p, &f.metricTarget, "40")
-				in2.Font(theme.FontMono).Width(68)
+		if mode == "custom" {
+			sRow(c, p, i18n.T("board.verify.metricShort", "Target metric"), i18n.T("board.verify.metricDesc", "Optional benchmark metric and goal"), func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					in1 := g3Input(c.Key(keyPrefix+"-m-name"), p, &f.metricName, "p99_ms")
+					in1.Font(theme.FontMono).Width(116)
+					in2 := g3Input(c.Key(keyPrefix+"-m-tgt"), p, &f.metricTarget, "40")
+					in2.Font(theme.FontMono).Width(68)
+				})
 			})
-		})
-		sRow(c, p, i18n.T("board.verify.frozenShort", "Frozen paths"), i18n.T("board.verify.frozenDesc", "Files agents must not edit"), func() {
-			in := g3Input(c.Key(keyPrefix+"-frozen"), p, &f.frozenPaths, "*_test.go, go.mod")
-			in.Font(theme.FontMono).Width(190)
-		})
+			sRow(c, p, i18n.T("board.verify.frozenShort", "Frozen paths"), i18n.T("board.verify.frozenDesc", "Files agents must not edit"), func() {
+				in := g3Input(c.Key(keyPrefix+"-frozen"), p, &f.frozenPaths, "*_test.go, go.mod")
+				in.Font(theme.FontMono).Width(190)
+			})
+		}
 	})
 
 	sGroup(c, p, i18n.T("board.autopilot.groupTitle", "Autopilot policy"), func() {
@@ -1744,18 +1869,38 @@ func (a *App) bdVerifyAutopilotGroups(c *ui.Context, p *theme.Palette, st *bdSta
 					f.keepOrRevert = !f.keepOrRevert
 				}
 			})
-			rgLabel := i18n.T("board.autopilot.reviewGate", "Zero-context review gate")
+			rgLabel := i18n.T("board.autopilot.reviewGate", "Independent code review")
 			sRow(c, p, rgLabel, i18n.T("board.autopilot.reviewGateDesc", "Independent reviewer checks each diff"), func() {
 				if cmpSwitch(c, p, rgLabel, f.reviewGate, false) {
 					f.reviewGate = !f.reviewGate
 				}
 			})
-			sRow(c, p, i18n.T("board.autopilot.tracks", "Parallel tracks"), i18n.T("board.autopilot.tracksDesc", "Explore ideas simultaneously in separate worktrees"), func() {
+			sRow(c, p, i18n.T("board.autopilot.tracks", "Parallel branches"), i18n.T("board.autopilot.tracksDesc", "Explore ideas simultaneously in separate worktrees"), func() {
 				if f.tracksCount < 1 {
 					f.tracksCount = 1
 				}
 				bdStepper(c, p, keyPrefix+"-tr", &f.tracksCount, 1, 8)
 			})
 		}
+	})
+	if f.autopilotOn {
+		a.bdLimitRows(c, p, f, keyPrefix)
+	}
+}
+
+// bdLimitRows is where a run stops by itself. The placeholders are what
+// holds while a field is empty (autopilot/core.go).
+func (a *App) bdLimitRows(c *ui.Context, p *theme.Palette, f *bdForm, keyPrefix string) {
+	sFold(c, p, keyPrefix+"-limits", i18n.T("board.autopilot.limits", "Limits"), nil, false, func() {
+		row := func(key, title, desc, ph string, v *string) {
+			sRow(c, p, title, desc, func() {
+				in := g3Input(c.Key(keyPrefix+key), p, v, ph)
+				in.Font(theme.FontMono).Width(68)
+			})
+		}
+		row("-lim-n", i18n.T("board.autopilot.limitAttempts", "Attempts"), "", "30", &f.maxAttempts)
+		row("-lim-min", i18n.T("board.autopilot.limitMinutes", "Time (minutes)"), "", "∞", &f.maxWallMin)
+		row("-lim-usd", i18n.T("board.autopilot.limitCost", "Cost (USD)"),
+			i18n.T("board.autopilot.limitCostDesc", "Estimated at API prices. 0 for no limit"), "20", &f.maxCostUSD)
 	})
 }

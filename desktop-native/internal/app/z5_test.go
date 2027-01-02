@@ -233,7 +233,7 @@ func TestZ5DiffSelection(t *testing.T) {
 	var has bool
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Background(paletteLight.Background).Padding(16).Children(func() {
-			a.w6Diff(c, paletteLight, "z5-diffsel", "", strings.Join(lines, "\n"), "notes.md", 1)
+			a.w6DiffChanges(c, paletteLight, "z5-diffsel", []hdcChange{{new: strings.Join(lines, "\n"), at: diffAt{whole: true}}}, w6DiffOpts{path: "notes.md"})
 		})
 		sel, has = c.TextSelection()
 	}, 700, 520)

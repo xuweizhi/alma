@@ -271,7 +271,8 @@ import { buildAgentMissionSummary, type AgentCrewTimeline, type AgentMissionWith
 import { removeNoOutputNotices } from './personal/noOutputCleanup';
 
 const _require = createRequire(import.meta.url);
-const DatabaseConstructor = _require('better-sqlite3');
+/** better-sqlite3, the one copy of SQLite this process may open the chat database with. */
+export const DatabaseConstructor = _require('better-sqlite3');
 
 /** Recently Deleted: how long a deleted thread stays restorable. */
 export const THREAD_TRASH_RETENTION_DAYS = 30;

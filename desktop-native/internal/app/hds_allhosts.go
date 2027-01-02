@@ -60,13 +60,27 @@ func (a *App) hdsAllList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 	now := c.Now().UnixMilli()
 	hosts := sel.Hosts.Hosts
 	hss := make([]hdsSel, len(hosts))
+	lists := make([][]herdr.Conversation, len(hosts))
 	rows := make([]hdsAllRows, len(hosts))
 	for i := range hosts {
 		h := hosts[i]
 		st, act := a.hdsWatch(h.ID)
 		hss[i] = hdsSel{Reg: sel.Reg, Hosts: sel.Hosts, Host: &h, Store: st, Activity: act, State: st.State()}
-		rows[i] = a.hdsAllRowsOf(hss[i], now)
+		lists[i] = a.hdsAllConvs(hss[i])
 		a.hdsPollWsIcons(hss[i])
+	}
+	once := &a.hds.lists.once // hds_once.go
+	lists, again := once.of(hss, lists, now)
+	if again > 0 {
+		c.After(again)
+	}
+	open := once.at(a.hdsAllOpen(hss))
+	for i := range hosts {
+		activeTab := ""
+		if open.host == i {
+			activeTab = open.row
+		}
+		rows[i] = a.hdsAllRowsOf(hss[i], lists[i], activeTab, now)
 	}
 	// Every computer's pinned chats in one Pinned section on top, as the
 	// phone shows them (Discord: oreoft); each row still opens on its own
@@ -82,23 +96,39 @@ func (a *App) hdsAllList(c *ui.Context, p *theme.Palette, sel hdsSel) {
 	a.hdsAllDone(c, p, hss, rows, now) // hds_done.go
 }
 
-// hdsAllRowsOf is hs's chats, pinned ones apart (hds_pinned.go).
-func (a *App) hdsAllRowsOf(hs hdsSel, now int64) hdsAllRows {
+// hdsAllConvs is hs's chats as kept (hdsConversations), none while it can't
+// show any yet.
+func (a *App) hdsAllConvs(hs hdsSel) []herdr.Conversation {
 	st := hs.State
 	if hs.Store == nil || hs.Host == nil || st.Available != herdr.AvailYes || !st.HerdrOnline ||
 		(len(st.Snapshot.Workspaces) == 0 && !st.Live) {
-		return hdsAllRows{}
+		return nil
 	}
 	act := hs.Activity.State()
-	list := a.hdsConversations(hs, &act, "")
+	return a.hdsConversations(hs, &act, "")
+}
+
+// hdsAllOpen is the row of the chat on screen, in the list of the computer
+// it was opened on.
+func (a *App) hdsAllOpen(hss []hdsSel) hdsOnceRow {
+	route := a.cvRoute()
+	for i := range hss {
+		if pane := hdsActivePane(hss[i], route); pane != "" {
+			return hdsOnceRow{i, herdr.ConversationRowID(hss[i].State.Snapshot, pane)}
+		}
+	}
+	return hdsOnceRow{host: -1}
+}
+
+// hdsAllRowsOf is list, hs's chats, pinned ones apart (hds_pinned.go).
+func (a *App) hdsAllRowsOf(hs hdsSel, list []herdr.Conversation, activeTab string, now int64) hdsAllRows {
+	if len(list) == 0 {
+		return hdsAllRows{activeTab: activeTab}
+	}
 	_, list = hdsSplitSnoozed(list, now)
 	laterMap := a.hdsLaterTabs(hs.Host.ID)
 	laterRows, list := hdsSplitLater(laterMap, list, now)
-	doneRows, list := hdsSplitDone(st.DoneTabs, list)
-	activeTab := ""
-	if pane := st.Snapshot.FindPane(hdsActivePane(hs, a.cvRoute())); pane != nil {
-		activeTab = herdr.ConversationRowID(st.Snapshot, pane.ID)
-	}
+	doneRows, list := hdsSplitDone(hs.State.DoneTabs, list)
 	if a.hds.unreadOnly {
 		laterRows = hdsUnreadOf(laterRows, activeTab)
 		doneRows = hdsUnreadOf(doneRows, activeTab)
@@ -212,6 +242,7 @@ func (a *App) hdsAllHost(c *ui.Context, p *theme.Palette, hs hdsSel, rows hdsAll
 		if look := hdsLookOf(hs.Host); look != nil && look.text != "" {
 			ui.Text(c, look.text).FontSize(hdsSubFs()).TextColor(p.MutedForeground.Alpha(0.8)).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0)
 		}
+		a.hdsAllHostNew(c, p, hs) // hds_newtab_host.go
 	})
 	note := func(text string) {
 		ui.Text(c.Key("note"), text).FillWidth().Padding(2, 8, 4, 8).FontSize(hdsSubFs()).LineHeight(1.5).
@@ -244,7 +275,7 @@ func (a *App) hdsAllHost(c *ui.Context, p *theme.Palette, hs hdsSel, rows hdsAll
 		if s.unreadOnly {
 			note(i18n.T("herdr.sidebar.allRead", "All caught up"))
 		} else {
-			note(i18n.T("herdr.empty.noAgents", "No agents yet"))
+			note(i18n.T("herdr.page.noAgents", "No agents yet"))
 		}
 		return
 	}

@@ -3,8 +3,8 @@ package app
 // Markdown images in replies, as response.tsx's LocalImage shows them:
 //   - every image, also one inside a line of text or a link (badges,
 //     `text ![x](y) text`), shows as an image (Options.InlineImage);
-//   - a relative path with no workspace says "Cannot resolve relative image
-//     path: …", a failure names the resolved path;
+//   - a relative path starts at the chat's folder; a picture that is not
+//     there leaves a quiet row with its file name (msg_pic_again.go);
 //   - a local image, or a remote one at least 100×100 natural px, is
 //     annotatable: pointer, hover 90% opacity, click opens the lightbox,
 //     and the "Annotate & Edit" button shows on hover. Smaller remote ones
@@ -28,25 +28,25 @@ const w5InlineImgMaxW = 624
 
 // w5ImgRef resolves a markdown image's address as LocalImage does: the
 // path a local one reads (relative ones in the workspace), whether it is
-// local, and the error a relative path with no workspace gives.
-func (a *App) w5ImgRef(u string) (resolved string, local bool, errMsg string) {
+// local, and false in ok for a relative path whose folder is not known.
+func (a *App) w5ImgRef(u string) (resolved string, local, ok bool) {
 	if strings.HasPrefix(u, "data:") || !msgLocalImage(u) {
-		return u, false, ""
+		return u, false, true
 	}
 	path := strings.TrimPrefix(u, "file://")
 	abs := strings.HasPrefix(u, "file://") || strings.HasPrefix(path, "/") || filepath.IsAbs(path) ||
 		len(path) > 2 && path[1] == ':' && (path[2] == '/' || path[2] == '\\')
 	if abs {
-		return u, true, ""
+		return u, true, true
 	}
 	ws := ""
 	if w := a.cvThreadWorkspace(); w != nil {
 		ws = w.Path
 	}
 	if ws == "" {
-		return u, true, "Cannot resolve relative image path: " + u
+		return u, true, false
 	}
-	return strings.TrimRight(ws, `/\`) + "/" + strings.TrimPrefix(path, "./"), true, ""
+	return strings.TrimRight(ws, `/\`) + "/" + strings.TrimPrefix(path, "./"), true, true
 }
 
 // w5ImgAnnotatable reports an image a click opens and the Annotate & Edit
@@ -62,17 +62,13 @@ func w5ImgAnnotatable(local bool, pic *cvTeamPic) bool {
 	return w >= 100 && h >= 100
 }
 
-// w5ImgError is LocalImage's error: inline-flex rounded-md
-// bg-destructive/10 px-2 py-1 text-sm text-destructive.
-func w5ImgError(c *ui.Context, p *theme.Palette, msg string) {
-	ui.Row(c).Padding(3.25, 6.5).Radius(radiusMd).Background(p.Destructive.Alpha(.1)).Children(func() {
-		ui.Text(c, msg).FontSize(textSm).LineHeight(lhSm).TextColor(p.Destructive).MaxLines(1)
-	})
-}
-
 // w5MdImage is one image of a paragraph of images alone (msgImageBlock):
 // local files at most maxH tall, remote ones as large as they are.
 func (a *App) w5MdImage(c *ui.Context, p *theme.Palette, ts *threadState, u string, maxH float32) {
+	a.w5MdImageSet(c, p, ts, u, maxH, msgImgSet{})
+}
+
+func (a *App) w5MdImageSet(c *ui.Context, p *theme.Palette, ts *threadState, u string, maxH float32, set msgImgSet) {
 	_, a.w5().winH = c.Size()
 	if cvIsVideo("", u) { // ![](clip.mp4) plays in place (cv_video.go)
 		_, wh := c.Size()
@@ -82,15 +78,15 @@ func (a *App) w5MdImage(c *ui.Context, p *theme.Palette, ts *threadState, u stri
 		a.cvInlineVideo(c, p, "md:"+u, u, cvVidMaxW, maxH)
 		return
 	}
-	resolved, local, errMsg := a.w5ImgRef(u)
-	if errMsg != "" {
-		w5ImgError(c, p, errMsg)
+	resolved, local, ok := a.w5ImgRef(u)
+	if !ok && !a.cvThreadWorkspaceWaits() {
+		a.msgPicFailed(c, p, u, msgImageName(u, ""))
 		return
 	}
 	pic := a.msgPic(u)
 	switch {
 	case pic.failed:
-		w5ImgError(c, p, "Failed to load: "+resolved)
+		a.msgPicFailed(c, p, u, msgImageName(resolved, "")) // msg_pic_again.go
 		return
 	case pic.src == nil:
 		ui.Box(c).Size(200, 150).Radius(radiusMd).Background(p.Muted).Label("Loading image...")
@@ -122,7 +118,7 @@ func (a *App) w5MdImage(c *ui.Context, p *theme.Palette, ts *threadState, u stri
 			}
 			img.Opacity(img.AnimateWith("op", op, 150*time.Millisecond, ui.CubicBezier(.4, 0, .2, 1)))
 			if img.Clicked() {
-				a.msgLightbox(c, u, name, threadID, false)
+				a.msgLightboxSet(c, set, u, name, threadID, false)
 			}
 		}
 		a.w5ImageMenu(c, img, pic, u, name, threadID)
@@ -152,18 +148,40 @@ func (a *App) w5ImageMenu(c *ui.Context, el ui.Element, pic *cvTeamPic, u, name,
 	})
 }
 
+func (a *App) w5ProseWidth() float32 {
+	st := a.w5()
+	if st.mdWByThread != nil {
+		if w, ok := st.mdWByThread[a.current]; ok && w > 0 {
+			return w
+		}
+	}
+	return st.mdW
+}
+
 // w5ProseW keeps r's width, the assistant's prose column at the last
 // layout, for images within text to fit it (InlineImage sizes them as it
 // builds, before layout); a new width builds the prose again. Inline images
-// are capped at w5InlineImgMaxW, so column changes above that width never
-// resize any image and must not invalidate markdown paragraph caches.
+// are capped at w5InlineImgMaxW, quantized to whole DIPs, and tracked per
+// thread so split panes / side chat with different widths never ping-pong
+// prose.Revision++ at 120fps.
 func (a *App) w5ProseW(c *ui.Context, r ui.Rect) {
 	if r.W <= 0 {
 		return
 	}
-	w := min(r.W, w5InlineImgMaxW)
-	if w != a.w5().mdW {
-		a.w5().mdW = w
+	w := float32(int(min(r.W, w5InlineImgMaxW) + 0.5))
+	st := a.w5()
+	if st.mdWByThread == nil {
+		st.mdWByThread = map[string]float32{}
+	}
+	prev, had := st.mdWByThread[a.current]
+	if !had {
+		prev = st.mdW
+	}
+	if w != prev {
+		st.mdWByThread[a.current] = w
+		if a.cvPane == nil {
+			st.mdW = w
+		}
 		a.msgState().prose.Revision++
 		c.Services().Invalidate()
 	}
@@ -177,8 +195,8 @@ func (a *App) w5MdOptions(p *theme.Palette, s *msgUIState) {
 		if dest == "" {
 			return markdown.InlineObject{}, false
 		}
-		_, local, errMsg := a.w5ImgRef(dest)
-		if errMsg != "" {
+		_, local, ok := a.w5ImgRef(dest)
+		if !ok && !a.cvThreadWorkspaceWaits() {
 			return markdown.InlineObject{}, false
 		}
 		pic := a.msgPic(dest)
@@ -201,7 +219,7 @@ func (a *App) w5MdOptions(p *theme.Palette, s *msgUIState) {
 		if wh := a.w5().winH; local && wh > 0 && h > wh*.6 {
 			w, h = w*wh*.6/h, wh*.6
 		}
-		if cw := a.w5().mdW; cw > 0 && w > cw {
+		if cw := a.w5ProseWidth(); cw > 0 && w > cw {
 			w, h = cw, h*cw/w // a narrow window's column (w5ProseW)
 		}
 		src := pic.src

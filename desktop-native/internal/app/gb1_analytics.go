@@ -116,7 +116,7 @@ func gb1CaptureFrom(a *App, event string, props map[string]any, url string) {
 var gb1SettingsEvents = map[string]bool{
 	"memory_settings_viewed": true, "memory_searched": true, "memory_added": true,
 	"memory_embedding_rebuild_clicked": true, "provider_builtin_activated": true,
-	"provider_custom_added": true,
+	"provider_custom_added": true, "settings_section_viewed": true,
 }
 
 // gb1Track is useAnalytics().track.

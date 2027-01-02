@@ -3,8 +3,10 @@
 Alma is an AI agent harness and the GUI client for [herdr](https://herdr.dev)
 on macOS, Windows, Linux, iPhone and Android. It shows every Claude Code, Codex
 and pi agent as a chat, tells you which one needs you, and lets you answer from
-your desk or your phone. It also has its own agent with every major model
-provider, skills, MCP, a built-in browser and local memory.
+your desk or your phone. One chat can lead the others, a chat can be handed to
+another agent word for word, and search finds what was said in any of them. It
+also has its own agent with every major model provider, skills, MCP, a built-in
+browser and local memory.
 
 **Download**: installers for macOS, Windows and Linux, the Android APK and the
 iPhone beta (TestFlight) are at [alma.now](https://alma.now/#download). You
@@ -18,16 +20,16 @@ don't need to build anything. The docs are there too.
 <tbody><tr>
 <td align="center" width="240" height="72"><a href="https://modelflare.dev/sign-up?utm_source=github&amp;utm_campaign=alma" rel="sponsored"><picture><source media="(prefers-color-scheme: dark)" srcset="website/assets/sponsors/modelflare-dark.svg"><img src="website/assets/sponsors/modelflare.svg" height="40" alt="Modelflare"></picture></a></td>
 <td align="center" width="240" height="72"><a href="https://apinebula.cc/ref/430ee99488682feb" rel="sponsored"><picture><source media="(prefers-color-scheme: dark)" srcset="website/assets/sponsors/apinebula-dark.svg"><img src="website/assets/sponsors/apinebula.svg" height="40" alt="APINEBULA"></picture></a></td>
-<td align="center" width="240" height="72"><a href="mailto:yetoneful@gmail.com?subject=Sponsoring%20Alma"><sub>Your logo</sub></a></td>
+<td align="center" width="240" height="72"><a href="https://alma.now/#become-a-sponsor"><sub>Your logo</sub></a></td>
 </tr></tbody>
 <tbody><tr>
-<td align="center" width="240" height="72"><a href="mailto:yetoneful@gmail.com?subject=Sponsoring%20Alma"><sub>Your logo</sub></a></td>
-<td align="center" width="240" height="72"><a href="mailto:yetoneful@gmail.com?subject=Sponsoring%20Alma"><sub>Your logo</sub></a></td>
-<td align="center" width="240" height="72"><a href="mailto:yetoneful@gmail.com?subject=Sponsoring%20Alma"><sub>Your logo</sub></a></td>
+<td align="center" width="240" height="72"><a href="https://alma.now/#become-a-sponsor"><sub>Your logo</sub></a></td>
+<td align="center" width="240" height="72"><a href="https://alma.now/#become-a-sponsor"><sub>Your logo</sub></a></td>
+<td align="center" width="240" height="72"><a href="https://alma.now/#become-a-sponsor"><sub>Your logo</sub></a></td>
 </tr></tbody>
 </table>
 
-[Become a sponsor](mailto:yetoneful@gmail.com?subject=Sponsoring%20Alma)
+[Become a sponsor](https://alma.now/#become-a-sponsor)
 
 ## Repository layout
 

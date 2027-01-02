@@ -267,6 +267,7 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 		}
 		return false
 	})
+	st := pageState[botsSettingsState](&sh.a.sw, "bots")
 	sh.a.botsRefresh()
 	sh.frames(40)
 
@@ -283,20 +284,27 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 			sh.a.bots.bots[i].Model = &mira
 		}
 	}
-	sh.a.sw.pages["bots"].(*botsSettingsState).editModel = mira
 	sh.frames(2)
-	// Once in her row, and twice on the menu: its words, and its name to a
-	// screen reader.
-	if n := len(sh.tt.FindAll("Claude Code · Opus 5.6")); n != 3 || !sh.tt.HasText("Opus 5.6") {
-		t.Errorf("Mira's harness is on the page %d times, want her row and her model: %q", n, sh.tt.Texts())
+	if joined := strings.Join(sh.tt.Texts(), "\n"); !strings.Contains(joined, "Claude Code · Opus 5.6") {
+		t.Errorf("Mira's row doesn't say what she runs on: %q", sh.tt.Texts())
+	}
+	sh.a.botsShow(st, "mira", "")
+	sh.frames(40)
+	if !sh.tt.HasText("Claude Code · Opus 5.6") {
+		t.Errorf("Mira's page doesn't say what she runs on: %q", sh.tt.Texts())
 	}
 
-	for _, s := range []string{"Routines", "New routine", "Morning standup digest", "Check the release feeds", "Weekly retro notes",
-		"Memory", "Daily notes", "2026-12-19", "1.8 KB", "People", "Yin", "Ari"} {
-		if !sh.tt.HasText(s) {
-			t.Errorf("missing %q\ntexts: %q", s, sh.tt.Texts())
+	has := func(words ...string) {
+		t.Helper()
+		for _, s := range words {
+			if !sh.tt.HasText(s) {
+				t.Errorf("missing %q\ntexts: %q", s, sh.tt.Texts())
+			}
 		}
 	}
+	sh.click(t, "Routines")
+	sh.frames(40)
+	has("New routine", "Morning standup digest", "Check the release feeds", "Weekly retro notes")
 	joined := strings.Join(sh.tt.Texts(), "\n")
 	for _, s := range []string{"Weekdays at 09:00 · Next run in", "→ [Feishu] 产品群", "Every 2 hours · Next run in", "Last run about 1 hour ago",
 		"· Paused · Not run yet"} {
@@ -304,9 +312,13 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 			t.Errorf("no %q in %q", s, sh.tt.Texts())
 		}
 	}
-	artThumbShot(t, sh.tt, "bots-routines-memory")
+	artThumbShot(t, sh.tt, "bots-routines")
 
 	// Search this bot's memory.
+	sh.click(t, "Memory")
+	sh.frames(40)
+	has("Daily notes", "2026-12-19", "1.8 KB", "People", "Yin", "Ari")
+	artThumbShot(t, sh.tt, "bots-memory")
 	m := sh.a.sw.pages["bots"].(*botsSettingsState).mem
 	m.q = "standup"
 	sh.a.botMemSearch(m)
@@ -339,15 +351,12 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 	// MEMORY.md saves what was edited.
 	m.draft = memory + "- Retro moved to Thursday.\n"
 	sh.frames(2)
-	sh.click(t, "Save MEMORY.md")
-	for i := 0; i < 300 && (m.saving || m.data.Memory != m.draft); i++ {
-		sh.frames(1)
-	}
+	sh.until(t, "the memory's save", func() bool { return !m.save.sending && m.data.Memory == m.draft })
+	sh.click(t, "Routines")
+	sh.frames(40)
 
 	// New routine: Deliver to is the DM unless a channel is picked, and
-	// Model / effort fold under Advanced. The profile behind the dialog
-	// can already show its own effort selector.
-	profileEfforts := len(sh.tt.FindAll("Reasoning effort"))
+	// Model / effort fold under Advanced.
 	sh.click(t, "New routine")
 	sh.frames(30)
 	for _, s := range []string{"Deliver to", "1:1 DM with Mira", "Advanced"} {
@@ -355,8 +364,8 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 			t.Errorf("dialog: missing %q\ntexts: %q", s, sh.tt.Texts())
 		}
 	}
-	if len(sh.tt.FindAll("Reasoning effort")) != profileEfforts {
-		t.Errorf("routine effort not folded: %q", sh.tt.Texts())
+	if sh.tt.HasText("Reasoning effort") {
+		t.Errorf("effort not folded: %q", sh.tt.Texts())
 	}
 	rt := sh.a.sw.pages["bots"].(*botsSettingsState).rt
 	rt.form.prompt = "Post a summary of the day"
@@ -410,12 +419,12 @@ func TestBotsRoutinesAndMemory(t *testing.T) {
 	}
 
 	// The default agent has Routines and Memory too.
-	st := sh.a.sw.pages["bots"].(*botsSettingsState)
-	st.selectedBotID = "alma"
-	sh.frames(30)
-	if !sh.tt.HasText("No routines yet") || !sh.tt.HasText("None yet") {
-		t.Errorf("default agent: %q", sh.tt.Texts())
-	}
+	sh.a.botsShow(st, "alma", "memory")
+	sh.frames(40)
+	has("None yet")
+	sh.a.botsShow(st, "alma", "routines")
+	sh.frames(40)
+	has("No routines yet")
 	if st.rt == nil || st.rt.bot.id != "alma" || !st.rt.bot.isDefault {
 		t.Fatalf("default agent scope %+v", st.rt)
 	}

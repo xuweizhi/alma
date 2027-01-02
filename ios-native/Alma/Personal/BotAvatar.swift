@@ -358,6 +358,8 @@ struct BotAvatarPickerView: View {
     @Binding var avatar: String
     @Binding var color: String
     let seed: String
+    /// Off where the page already shows the face, above this.
+    var preview = true
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -380,6 +382,35 @@ struct BotAvatarPickerView: View {
 
     private enum Mode { case face, emoji, picture }
 
+    private var kinds: some View {
+        Picker("Avatar", selection: Binding(get: { mode }, set: { choose($0) })) {
+            Text("Geometric").tag(Mode.face)
+            Text("Emoji").tag(Mode.emoji)
+            Text("Photo").tag(Mode.picture)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var randomize: some View {
+        Button {
+            Haptics.selection()
+            let sh = BotAvatarShape.allCases.randomElement() ?? .orb
+            let ex = BotAvatarExpr.allCases.randomElement() ?? .calm
+            let col = BotAvatarColor.palette.randomElement() ?? BotAvatarColor.palette[0]
+            mode = .face
+            lastShape = sh
+            lastExpr = ex
+            avatar = faceToken
+            color = col.hex
+            triggerBlink()
+        } label: {
+            Label("Randomize", systemImage: "shuffle")
+                .font(.caption.weight(.medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(preview ? .mini : .small)
+    }
+
     private var faceToken: String {
         BotAvatarSpec(shape: lastShape, expr: lastExpr, custom: "").token
     }
@@ -393,44 +424,27 @@ struct BotAvatarPickerView: View {
         let spec = BotAvatarSpec.resolve(avatar: avatar, seed: seed)
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Button {
-                    Haptics.selection()
-                    triggerBlink()
-                } label: {
-                    BotAvatarCircle(avatar: avatar, fallback: seed, colorHex: activeColorHex, size: 42, forceBlink: blinking)
-                        .scaleEffect(popScale)
-                        .frame(width: 56, height: 56)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.Surface.separator, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Avatar")
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("Avatar", selection: Binding(get: { mode }, set: { choose($0) })) {
-                        Text("Geometric").tag(Mode.face)
-                        Text("Emoji").tag(Mode.emoji)
-                        Text("Photo").tag(Mode.picture)
-                    }
-                    .pickerStyle(.segmented)
-
+                if preview {
                     Button {
                         Haptics.selection()
-                        let sh = BotAvatarShape.allCases.randomElement() ?? .orb
-                        let ex = BotAvatarExpr.allCases.randomElement() ?? .calm
-                        let col = BotAvatarColor.palette.randomElement() ?? BotAvatarColor.palette[0]
-                        mode = .face
-                        lastShape = sh
-                        lastExpr = ex
-                        avatar = faceToken
-                        color = col.hex
                         triggerBlink()
                     } label: {
-                        Label("Randomize", systemImage: "shuffle")
-                            .font(.caption.weight(.medium))
+                        BotAvatarCircle(avatar: avatar, fallback: seed, colorHex: activeColorHex, size: 42, forceBlink: blinking)
+                            .scaleEffect(popScale)
+                            .frame(width: 56, height: 56)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.Surface.separator, lineWidth: 0.75))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Avatar")
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        kinds
+                        randomize
+                    }
+                } else {
+                    kinds
+                    randomize.labelStyle(.iconOnly)
                 }
             }
 
@@ -573,7 +587,8 @@ struct BotAvatarPickerView: View {
                 lastExpr = .calm
                 lastEmoji = trimmed
             }
-            if color.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Not where what changes is saved by itself: looking isn't choosing.
+            if preview, color.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 color = BotAvatarColor.defaultHex
             }
             initialized = true
@@ -596,7 +611,8 @@ struct BotAvatarPickerView: View {
         mode = next
         switch next {
         case .face: avatar = faceToken
-        case .emoji: avatar = lastEmoji
+        // With none chosen yet it keeps the face it has.
+        case .emoji: if !lastEmoji.isEmpty { avatar = lastEmoji }
         case .picture:
             if lastPicture.isEmpty { choosing = true } else { show(lastPicture) }
         }

@@ -26,12 +26,15 @@ extension EnvironmentValues {
 /// What a face says at its corner.
 enum FaceMark: Equatable, Sendable {
     case waiting, unread, working
+    /// A bot that asks for a job.
+    case applying
 
     var color: Color {
         switch self {
         case .waiting: Theme.Status.waiting
         case .unread: Theme.Personal.blue
         case .working: Theme.Personal.teal
+        case .applying: Theme.Personal.blue
         }
     }
 
@@ -40,6 +43,7 @@ enum FaceMark: Equatable, Sendable {
         case .waiting: "Needs approval"
         case .unread: "Unread"
         case .working: "Working…"
+        case .applying: "Applying"
         }
     }
 }
@@ -86,6 +90,8 @@ struct FaceButton<Face: View, Items: View>: View {
     @ViewBuilder let menu: () -> Items
     @ScaledMetric(relativeTo: .caption) private var nameSize: CGFloat = 11.5
 
+    private var loud: Bool { picked || mark == .unread || mark == .waiting || mark == .applying }
+
     var body: some View {
         Menu { menu() } label: {
             VStack(spacing: 5) {
@@ -93,8 +99,8 @@ struct FaceButton<Face: View, Items: View>: View {
                     .frame(width: 50, height: 48)
                     .overlay(alignment: .topTrailing) { if let mark { FaceDot(mark: mark) } }
                 Text(name)
-                    .font(.system(size: nameSize, weight: picked || mark == .unread || mark == .waiting ? .medium : .regular))
-                    .foregroundStyle(picked || mark == .unread || mark == .waiting ? Theme.Text.primary : Theme.Text.secondary)
+                    .font(.system(size: nameSize, weight: loud ? .medium : .regular))
+                    .foregroundStyle(loud ? Theme.Text.primary : Theme.Text.secondary)
                     .lineLimit(1)
                     .padding(.horizontal, 3)
             }
@@ -127,12 +133,19 @@ private struct FaceDot: View {
     let mark: FaceMark
 
     var body: some View {
+        // An applicant waves: a dot would say there is something to read.
+        let size: CGFloat = mark == .applying ? 17 : 11
         Circle()
             .fill(mark.color)
-            .frame(width: 11, height: 11)
+            .frame(width: size, height: size)
+            .overlay {
+                if mark == .applying {
+                    Image(systemName: "hand.wave.fill").font(.system(size: 9)).foregroundStyle(.white)
+                }
+            }
             .padding(2.5)
             .background(Circle().fill(page))
-            .offset(x: 1, y: -2)
+            .offset(x: mark == .applying ? 3 : 1, y: -2)
             .transition(.opacity)
     }
 }
@@ -171,11 +184,9 @@ struct RoomFace: View {
     }
 }
 
-/// The strip's end: a new bot or a new room. A dot says that bots have
-/// proposed something, which its menu opens.
+/// The strip's end: a new bot or a new room.
 struct FaceAdd<Items: View>: View {
     @Environment(\.faceRing) private var ring
-    var proposals = 0
     @ViewBuilder let items: () -> Items
     @ScaledMetric(relativeTo: .caption) private var nameSize: CGFloat = 11.5
 
@@ -187,7 +198,6 @@ struct FaceAdd<Items: View>: View {
                     .frame(width: ChatHome.face, height: ChatHome.face)
                     .overlay { Image(systemName: "plus").font(.system(size: 17, weight: .regular)).foregroundStyle(Theme.Text.secondary) }
                     .frame(width: 50, height: 48)
-                    .overlay(alignment: .topTrailing) { if proposals > 0 { FaceDot(mark: .waiting) } }
                 Text("New")
                     .font(.system(size: nameSize))
                     .foregroundStyle(Theme.Text.secondary)

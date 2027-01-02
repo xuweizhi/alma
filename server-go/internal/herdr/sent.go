@@ -52,16 +52,72 @@ const sentLimit = 512 << 20
 const sentChunk = 8 << 20
 
 // VerifySentFile checks that rawPath was sent by pane's agent via `alma send`
-// and returns the cleaned absolute path to the regular file on disk.
+// and returns the cleaned absolute path to the regular file on disk. A pane
+// of another of hc's machines has its files there (SentOnMachine): the same
+// path here, if there is one, is another file.
 func (s *Service) VerifySentFile(ctx context.Context, pane, rawPath string) (string, error) {
+	p, err := s.sentPath(ctx, pane, rawPath)
+	if err != nil {
+		return "", err
+	}
+	if machine := s.paneMachine(pane); machine != "" {
+		return "", errors.New("the file is on " + machine + ", not on this computer")
+	}
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", errors.New("file not found")
+	}
+	return p, nil
+}
+
+// SentOnMachine is VerifySentFile for a pane whose agent runs on another of
+// hc's machines: the path there of the file it sent, and what answers a
+// request with a file of that machine. serve is nil for a pane of this
+// computer.
+func (s *Service) SentOnMachine(ctx context.Context, pane, rawPath string) (p string, serve func(w http.ResponseWriter, r *http.Request, file string), err error) {
+	machine := s.paneMachine(pane)
+	if machine == "" {
+		return "", nil, nil
+	}
+	if p, err = s.sentPath(ctx, pane, rawPath); err != nil {
+		return "", nil, err
+	}
+	if s.Runtime.Router == nil {
+		return "", nil, errors.New("herdr-core is not running")
+	}
+	exec := s.Runtime.Router.machineExec()
+	if exec == nil {
+		return "", nil, errors.New("herdr-core is not running")
+	}
+	return p, func(w http.ResponseWriter, r *http.Request, file string) {
+		s.serveMachineFile(w, r, exec, machine, file)
+	}, nil
+}
+
+// paneMachine is the hc machine pane's agent runs on, "" for this computer.
+func (s *Service) paneMachine(pane string) string {
+	if s == nil || s.Runtime == nil || s.Runtime.Sources == nil {
+		return ""
+	}
+	return MachineOf(s.Runtime.Sources.RemoteAddress(strings.TrimSpace(pane)))
+}
+
+// sentPath is rawPath, cleaned, when pane's agent says it sent it.
+func (s *Service) sentPath(ctx context.Context, pane, rawPath string) (string, error) {
 	if s == nil || s.Transcript == nil {
 		return "", errors.New("herdr transcript unavailable")
 	}
-	p := expandHome(strings.TrimSpace(rawPath))
-	if p == "" || !filepath.IsAbs(p) || strings.ContainsRune(p, 0) {
+	rawPath = strings.TrimSpace(rawPath)
+	p := expandHome(rawPath)
+	posix := strings.HasPrefix(rawPath, "/")
+	if p == "" || (!filepath.IsAbs(p) && !posix) || strings.ContainsRune(p, 0) {
 		return "", errors.New("absolute path required")
 	}
-	p = filepath.Clean(p)
+	if posix && !filepath.IsAbs(p) { // a Mac's or Linux's, asked of Windows
+		p = path.Clean(p)
+	} else {
+		p = filepath.Clean(p)
+	}
 	tpath, format, _, code, found, err := s.Transcript(ctx, strings.TrimSpace(pane))
 	if err != nil || !found || code != "" || !chatFormat(format) {
 		return "", errors.New("pane transcript not found")
@@ -73,10 +129,6 @@ func (s *Service) VerifySentFile(ctx context.Context, pane, rawPath string) (str
 	}
 	if !sent[p] {
 		return "", errors.New("not a file this pane's agent sent")
-	}
-	st, err := os.Stat(p)
-	if err != nil || !st.Mode().IsRegular() {
-		return "", errors.New("file not found")
 	}
 	return p, nil
 }
@@ -411,7 +463,7 @@ func SentFiles(cmd string) []string {
 			if a == "&&" || a == "||" || a == ";" || a == "|" || a == "&" {
 				break
 			}
-			if a == "--chat" || a == "--thread" || a == "--text" {
+			if a == "--chat" || a == "--thread" || a == "--text" || a == "--caption" {
 				j++
 				continue
 			}

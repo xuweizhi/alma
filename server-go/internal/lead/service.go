@@ -76,15 +76,16 @@ type herdrEffortSpec struct {
 // forwards each agent's native effort flag instead of silently dropping it (Discord: youngw).
 var herdrAgentEfforts = map[string]herdrEffortSpec{
 	"claude":    {[]string{"low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
-	"codex":     {[]string{"low", "medium", "high", "xhigh"}, func(e string) []string { return []string{"-c", "model_reasoning_effort=" + e} }},
+	"codex":     {[]string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}, func(e string) []string { return []string{"-c", "model_reasoning_effort=" + e} }},
 	"pi":        {[]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--thinking", e} }},
 	"omp":       {[]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--thinking", e} }},
 	"agy":       {[]string{"low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
 	"grok":      {[]string{"low", "medium", "high", "xhigh"}, func(e string) []string { return []string{"--reasoning-effort", e} }},
 	"codebuddy": {[]string{"minimal", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
+	"dim":       {[]string{"none", "low", "medium", "high", "xhigh", "max"}, func(e string) []string { return []string{"--effort", e} }},
 }
 
-const herdrEffortSupportedList = "alma, claude, codex, pi, omp, agy, grok, codebuddy"
+const herdrEffortSupportedList = "alma, claude, codex, pi, omp, agy, grok, codebuddy, dim"
 
 func resolveLeadEffort(agent, effort string) ([]string, error) {
 	if effort == "" {
@@ -104,6 +105,34 @@ func resolveLeadEffort(agent, effort string) ([]string, error) {
 		return nil, errf(400, "effort for %s is %s", agent, strings.Join(spec.efforts, ", "))
 	}
 	return spec.args(effort), nil
+}
+
+// modelEffortsHost is a Host that knows the levels one model of an agent
+// takes; model "" is the one the agent starts on in cwd, and nil is not known.
+type modelEffortsHost interface {
+	ModelEfforts(agent, cwd, model string) []string
+}
+
+// checkModelEffort refuses a level Codex takes on some models only (Persistent
+// is GPT-6.3 Astra's) when its catalog says this model has no such level:
+// Codex itself starts on any level and leaves refusing it to the API.
+// Another computer's catalog isn't read here.
+func (s *Service) checkModelEffort(agent, effort, cwd, model string, computer *Computer) error {
+	if agent != "codex" || effort == "" || computer != nil {
+		return nil
+	}
+	h, ok := s.host().(modelEffortsHost)
+	if !ok {
+		return nil
+	}
+	levels := h.ModelEfforts(agent, cwd, model)
+	if len(levels) == 0 || containsStr(levels, effort) {
+		return nil
+	}
+	if model == "" {
+		model = "on its current model"
+	}
+	return errf(400, "effort for %s %s is %s", agent, model, strings.Join(levels, ", "))
 }
 
 func containsStr(list []string, target string) bool {
@@ -128,6 +157,8 @@ type Pane struct {
 	ID, WorkspaceID, Agent, AgentStatus, TurnTitle, Cwd string
 	// BlockedKind is why a blocked pane is blocked ("disconnected", …).
 	BlockedKind string
+	// Session is the agent's own session there, "" when it isn't known.
+	Session string
 }
 
 // threadStatus is the pane's status as its thread's: an agent that quit
@@ -440,13 +471,19 @@ type Service struct {
 	// message.
 	freshAt map[string]int64
 	// answeredAt is when the user last answered a thread from the panel.
-	answeredAt   map[string]int64
-	prs          map[string]*prLook
-	seenAt       map[string]int64 // when a lead was last looked at (pull.go)
-	pullsBusy    bool
-	pullsWG      sync.WaitGroup
-	startedAt    int64
-	lastPolled   map[string]int64
+	answeredAt map[string]int64
+	prs        map[string]*prLook
+	seenAt     map[string]int64 // when a lead was last looked at (pull.go)
+	pullsBusy  bool
+	pullsWG    sync.WaitGroup
+	startedAt  int64
+	lastPolled map[string]int64
+	// seats is who sat in each followed herdr terminal (ref → seat.go),
+	// seatsNew that leads.json has yet to hear of one, strangeAt since when
+	// another agent is seen there.
+	seats        map[string]seat
+	seatsNew     bool
+	strangeAt    map[string]int64
 	woken        map[string]bool
 	pendOrder    []string
 	pending      map[string]*pendRec
@@ -474,6 +511,8 @@ func New(o Options) *Service {
 		prs:          map[string]*prLook{},
 		seenAt:       map[string]int64{},
 		lastPolled:   map[string]int64{},
+		seats:        map[string]seat{},
+		strangeAt:    map[string]int64{},
 		woken:        map[string]bool{},
 		pending:      map[string]*pendRec{},
 		failed:       map[string]*failRec{},
@@ -661,6 +700,7 @@ func parseStore(b []byte, s *Service) bool {
 		s.order = append(s.order, k)
 		s.leads[k] = l
 	}
+	s.seats = seatsFrom(raw.Val("seats"))
 	hs, _ := raw.Val("handoffs").([]any)
 	for _, hv := range hs {
 		ho, ok := hv.(*jsonx.Object)
@@ -748,6 +788,9 @@ func (s *Service) storeJSON() *jsonx.Object {
 	out.Set("version", 2)
 	out.Set("leads", leads)
 	out.Set("handoffs", hs)
+	if k := s.seatsJSON(); k != nil {
+		out.Set("seats", k)
+	}
 	return out
 }
 
@@ -1286,7 +1329,7 @@ func (s *Service) syncHerdrLeadMode() {
 		if !l.Active {
 			continue
 		}
-		if p := ParseRef(l.Ref); p != nil && p.Kind == "herdr" && p.ComputerID == "" {
+		if p := ParseRef(l.Ref); p != nil && p.Kind == "herdr" && p.ComputerID == "" && !s.takenOver(l.Ref) {
 			want[p.Pane] = url
 		}
 	}
@@ -1643,11 +1686,18 @@ func nextN(l *leadRec) int {
 // addChild puts a thread under a lead (or brings an archived one back);
 // s.mu held.
 func (s *Service) addChild(l *leadRec, c *childRec, reported string) (*childRec, error) {
-	for _, x := range l.Children {
-		if x.Ref == c.Ref {
+	for i, x := range l.Children {
+		if x.Ref != c.Ref {
+			continue
+		}
+		if c.Origin != "spawn" && x.Agent == c.Agent && !s.takenOver(c.Ref) {
 			x.Archived = false
 			return x, nil
 		}
+		// An old thread's terminal number, and another conversation in it.
+		l.LastN = max(l.LastN, x.N)
+		l.Children = append(l.Children[:i:i], l.Children[i+1:]...)
+		break
 	}
 	live := 0
 	for _, x := range l.Children {
@@ -1672,6 +1722,7 @@ func (s *Service) addChild(l *leadRec, c *childRec, reported string) (*childRec,
 		}
 		other.Children = kept
 	}
+	s.newSeat(c.Ref)
 	c.N = nextN(l)
 	c.Created = s.now()
 	c.Archived = false
@@ -1746,7 +1797,7 @@ func (s *Service) Spawn(ctx context.Context, b *jsonx.Object) (*jsonx.Object, er
 	var agent string
 	if b.Has("agent") {
 		if !IsAgent(b.Val("agent")) {
-			return nil, errf(400, "agent is alma, claude, codex, pi, omp, amp, opencode, devin, hermes, agy, grok or codebuddy")
+			return nil, errf(400, "agent is alma, claude, codex, pi, omp, amp, opencode, devin, hermes, agy, grok, codebuddy or dim")
 		}
 		agent = b.Val("agent").(string)
 	} else if isolated && cwd == "" && workspace == "" && computer == nil {
@@ -1772,6 +1823,9 @@ func (s *Service) Spawn(ctx context.Context, b *jsonx.Object) (*jsonx.Object, er
 	}
 	herdrEffortArgs, err := resolveLeadEffort(agent, effort)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkModelEffort(agent, effort, cwd, model, computer); err != nil {
 		return nil, err
 	}
 	if agent == "alma" {
@@ -2085,13 +2139,34 @@ func (s *Service) send(ctx context.Context, b *jsonx.Object, asked bool) (*jsonx
 		}
 		return out, nil
 	}
+	if err := s.sendHerdr(ctx, c.Ref, p, text); err != nil {
+		return nil, err
+	}
+	s.lock()
+	defer s.mu.Unlock()
+	s.freshAt[c.Ref] = s.now()
+	working()
+	l.Updated = s.now()
+	s.save()
+	s.changed(l.Ref, c.Ref)
+	out := jsonx.NewObject()
+	out.Set("ok", true)
+	return out, nil
+}
+
+// sendHerdr is a message to a herdr chat, here or on another computer; an
+// error for one that is closed or mid-turn. s.mu must not be held.
+func (s *Service) sendHerdr(ctx context.Context, ref string, p *Ref, text string) error {
+	if s.othersNow(ref, p) {
+		return errf(404, "%s", elsewhere)
+	}
 	if p.ComputerID != "" {
 		rb := jsonx.NewObject()
 		rb.Set("text", text)
 		rb.Set("pane", p.Pane)
 		status, body, err := s.host().Remote(ctx, p.ComputerID, "POST", "task", rb)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		o, _ := body.(*jsonx.Object)
 		var e any
@@ -2107,37 +2182,28 @@ func (s *Service) send(ctx context.Context, b *jsonx.Object, asked bool) (*jsonx
 			if code < 400 {
 				code = 409
 			}
-			return nil, errf(code, "%s", orHTTP(msg, status))
+			return errf(code, "%s", orHTTP(msg, status))
 		}
 	} else {
 		h := s.host().Herdr()
 		if h == nil || !h.EnsureOnline(ctx) {
-			return nil, errf(503, "herdr is not running")
+			return errf(503, "herdr is not running")
 		}
 		panes := s.snapPanes()
 		if panes != nil && panes[p.Pane] == nil {
-			return nil, errf(404, "that chat is closed")
+			return errf(404, "that chat is closed")
 		}
 		if pn := panes[p.Pane]; pn != nil && pn.AgentStatus == "working" {
-			return nil, errf(409, "that chat is mid-turn; wait for it (alma lead wait) and send again")
+			return errf(409, "that chat is mid-turn; wait for it (alma lead wait) and send again")
 		}
 		sb := jsonx.NewObject()
 		sb.Set("text", text)
 		sb.Set("pane", p.Pane)
 		if _, err := h.Start(ctx, sb); err != nil {
-			return nil, errf(502, "%s", err.Error())
+			return errf(502, "%s", err.Error())
 		}
 	}
-	s.lock()
-	defer s.mu.Unlock()
-	s.freshAt[c.Ref] = s.now()
-	working()
-	l.Updated = s.now()
-	s.save()
-	s.changed(l.Ref, c.Ref)
-	out := jsonx.NewObject()
-	out.Set("ok", true)
-	return out, nil
+	return nil
 }
 
 // hasAncestor walks from the proposed child to the proposed lead. Include

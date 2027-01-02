@@ -16,6 +16,7 @@ type botUserState struct {
 	botID   string
 	draft   string
 	saved   string
+	save    botSave[string]
 	offered bool // read, and this server and this bot have the file
 }
 
@@ -29,15 +30,16 @@ func (a *App) botsUser(st *botsSettingsState, bot *api.BotProfile) *botUserState
 	if a.client == nil || bot.IsDefault {
 		return u
 	}
-	go func() {
-		own, err := a.client.BotUser(a.ctx, bot.ID)
-		a.update(func() {
+	client, id := a.client, bot.ID
+	a.botLane("user/"+id, func() func() {
+		own, err := client.BotUser(a.ctx, id)
+		return func() {
 			if err != nil || own == nil {
 				return // an older server, or unread: nothing to type over
 			}
 			u.draft, u.saved, u.offered = *own, *own, true
-		})
-	}()
+		}
+	})
 	return u
 }
 
@@ -53,35 +55,7 @@ func (a *App) botsUserSection(c *ui.Context, p *theme.Palette, st *botsSettingsS
 			ui.Column(c).Gap(sgFieldY).Children(func() {
 				botsArea(c.Key("ed-user"), p, &u.draft, T("settings.bots.userPlaceholder", "Their name, how to address them… Empty: your own profile.")).
 					MinHeight(66).Label("USER.md")
-				if u.draft == u.saved {
-					return
-				}
-				ui.Row(c).Justify(ui.End).Children(func() {
-					if sButton(c.Key("ed-user-save"), p, btnPrimary, T("common.save", "Save"), st.busy).Clicked() {
-						a.botsSaveUser(st, u)
-					}
-				})
 			})
 		})
 	})
-}
-
-func (a *App) botsSaveUser(st *botsSettingsState, u *botUserState) {
-	if a.client == nil {
-		return
-	}
-	content := u.draft
-	st.busy, st.err, st.msg = true, "", ""
-	go func() {
-		err := a.client.UpdateBotUser(a.ctx, u.botID, content)
-		a.update(func() {
-			st.busy = false
-			if err != nil {
-				st.err = d6ErrText(err)
-				return
-			}
-			u.saved = content
-			st.msg = i18n.T("settings.bots.msgSavedUser", "Saved USER.md")
-		})
-	}()
 }

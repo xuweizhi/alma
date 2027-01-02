@@ -68,8 +68,11 @@ type ChatState struct {
 	AppendCount int
 	Queued      []QueuedMessage
 	Todos       []TodoItem
-	Settings    *AgentSettings
-	Home        string
+	// Subagents are those started by subagents, with the ones they hang
+	// under, which Items don't hold (subagents.go).
+	Subagents []NestedSubagent
+	Settings  *AgentSettings
+	Home      string
 	// Generation is bumped when the history starts over (another session):
 	// the view drops its anchors rather than replay.
 	Generation int
@@ -83,6 +86,9 @@ type ChatState struct {
 	// message it has on screen rather than take it down and put up another
 	// (postmortem/629).
 	SentAs map[string]string
+	// Redo is the id in Sending of a message being sent again in place of
+	// itself: what it takes the place of is not in Items (chat_redo.go).
+	Redo string
 }
 
 var (
@@ -149,6 +155,8 @@ type ChatStore struct {
 	// sentAfter: the last item the chat held when each shown message was
 	// sent (by its id): a whole page has the message only after that one.
 	sentAfter map[string]string
+	// redo is the message being sent again, if one is (chat_redo.go).
+	redo *chatRedo
 }
 
 // NewChatStore makes a store; Start begins following.
@@ -167,13 +175,14 @@ func NewChatStore(b *ChatBackend, paneID string) *ChatStore {
 func (s *ChatStore) State() ChatState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state
+	return s.shownLocked(s.state)
 }
 
 // set applies patch under the lock, then notifies.
 func (s *ChatStore) set(patch func(st *ChatState)) {
 	s.mu.Lock()
 	patch(&s.state)
+	s.redoSettle()
 	s.state.HasOlder = s.startIndex > 0
 	s.state.Generation = s.generation
 	fn := s.OnChange
@@ -537,7 +546,7 @@ func (s *ChatStore) loadLatestPage(ctx context.Context, allowSince bool) bool {
 			s.mustReplace, s.sessionID, s.hasServerTodos = true, "", false
 			s.generation++
 			s.startIndex, s.end = 0, 0
-			st.Items, st.Queued, st.Todos = s.indexed(nil), nil, nil
+			st.Items, st.Queued, st.Todos, st.Subagents = s.indexed(nil), nil, nil, nil
 		})
 		return false
 	}
@@ -557,6 +566,7 @@ func (s *ChatStore) loadLatestPage(ctx context.Context, allowSince bool) bool {
 	if hasServerTodos {
 		serverTodos = ParseTodos(rawTodos)
 	}
+	subagents := ParseSubagents(j["subagents"])
 	settings := ParseAgentSettings(j["settings"])
 	session, _ := j["session_id"].(string)
 	if ctx.Err() != nil {
@@ -621,6 +631,7 @@ func (s *ChatStore) loadLatestPage(ctx context.Context, allowSince bool) bool {
 		} else if replaced {
 			st.Todos = nil
 		}
+		st.Subagents = subagents
 		st.Settings = settings
 		st.Home = home
 		st.Phase = ChatPhase{Kind: "ready"}
@@ -732,6 +743,12 @@ func (s *ChatStore) follow(ctx context.Context) followResult {
 				s.missSince = time.Time{}
 				s.arrivedLocked(st, newQueued(st.Queued, q))
 				st.Queued = q
+			})
+		case "subagents":
+			subs := ParseSubagents(j["subagents"])
+			s.set(func(st *ChatState) {
+				s.missSince = time.Time{}
+				st.Subagents = subs
 			})
 		case "settings":
 			st2 := ParseAgentSettings(j["settings"])

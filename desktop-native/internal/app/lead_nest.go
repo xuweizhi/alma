@@ -5,17 +5,17 @@ package app
 // lead, its threads read as unrelated chats.
 
 import (
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/yetone/alma/desktop-native/internal/i18n"
-	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
 // leadNestMax is how deep leads/legion trees and forks nest.
 const leadNestMax = 4
+
 type leadNest struct {
 	ver    int
 	built  bool
@@ -26,6 +26,7 @@ type leadNest struct {
 	depth  map[string]int        // a row's depth
 	kids   map[string]int        // a lead's threads in the list (shown or folded)
 	lgLeaf map[string]lgLeafInfo // Legion Level-2+ leaf sub-sessions (Discord: 毛丁)
+	line   map[string]sbNestLine // its lines to the chats it hangs on (sb_nest_line.go)
 
 	// fork_nest.go: the leads' threads and the forks, together.
 	allKey sbForkKey
@@ -192,9 +193,12 @@ const leadFoldPath = "ui.foldLeadThreads"
 
 // leadFolded is whether a lead's threads are folded: the person's own
 // choice on its chevron, else true for a Legion commander (so squad members
-// start tucked inside their commander), else the setting. A conversation
-// that only has forks under it starts open.
+// start tucked inside their commander), else the setting, which speaks for
+// forks too (X: @LockUrLep).
 func (a *App) leadFolded(id string) bool {
+	if a.sbFoldHeld("kids:", id) {
+		return false // its rows are still on their way out
+	}
 	h := a.leadHub()
 	n := &h.nest
 	if f, ok := n.folded[id]; ok {
@@ -203,32 +207,111 @@ func (a *App) leadFolded(id string) bool {
 	if _, isLg := h.legionOps[leadAlmaRef(id)]; isLg {
 		return true
 	}
-	if n.leads != nil && !n.leads[id] {
-		return false
-	}
 	return truthy(a.settingAt(leadFoldPath))
 }
 
 // leadNestDepth is a sidebar row's depth under its lead.
 func (a *App) leadNestDepth(id string) int { return a.leadHub().nest.depth[id] }
 
-// leadNestIndent is how far a row of depth d sits in: its title lines up
-// with its lead's, past the lead's chevron.
-func leadNestIndent(d int, gap float32) float32 { return float32(d) * (12 + gap) }
+// leadNestIndent is how far a row of depth d sits in from its lead's: room
+// for the line under the lead's title and its arm (sb_nest_line.go).
+func leadNestIndent(d int, gap float32) float32 { return float32(d) * (16 + gap) }
 
-// leadNestChevron is the fold on a lead's row, before its title; it
-// reports a click. Rows of leads without threads in the list draw none.
-func (a *App) leadNestChevron(c *ui.Context, p *theme.Palette, id string, fg ui.Color) bool {
-	return a.sbNestChevron(c, p, id, a.leadHub().nest.kids[id], fg)
+const (
+	sbFoldGap = 2  // from the title's last letter to the arrow's box
+	sbFoldW   = 12 // the arrow's room in the row; what takes the click reaches 3 past it
+)
+
+// sbFoldAfter draws a row's title with the arrow that folds its rows right
+// after the words, and returns what grows in the row. The arrow used to come
+// before the title, so a row with one started a column further in than the
+// rows over and under it (user feedback: 「总觉得文字没有靠左对齐」). A long
+// title ends in its ellipsis before the arrow. A nil fold is a row without
+// rows under it: the title alone.
+func sbFoldAfter(c *ui.Context, title func() ui.Element, fold func()) ui.Element {
+	if fold == nil {
+		return title().Grow(1).MinWidth(0)
+	}
+	box := ui.Row(c.Key("title-fold")).Grow(1).MinWidth(0).Gap(sbFoldGap).AlignItems(ui.Center)
+	box.Children(func() {
+		title().Shrink(1).MinWidth(0)
+		fold()
+	})
+	return box
 }
 
-// sbNestChevron is the fold before the title of a row with kids rows
-// under it (none without); it reports a click.
-func (a *App) sbNestChevron(c *ui.Context, p *theme.Palette, id string, kids int, fg ui.Color) bool {
-	n := &a.leadHub().nest
-	if kids == 0 {
-		return false
+// sbFoldArrow is that arrow, of a group: right when shut, down when open.
+func sbFoldArrow(c *ui.Context, key, tip string, open bool, fg ui.Color) bool {
+	b := ui.ButtonBase(c.Key(key)).Size(sbFoldW+6, 18).Margin(0, -3).Radius(radiusSm).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Label(tip).Tooltip(tip)
+	col := fg.Alpha(.55)
+	if b.Hovered() {
+		col = fg
 	}
+	col = fadeColor(b, fgKey{}, col, hoverDuration)
+	b.Children(func() { sbFoldGlyph(c, open, col) })
+	return b.Clicked()
+}
+
+func sbFoldGlyph(c *ui.Context, open bool, col ui.Color) {
+	foldTurn(c, ui.Icon(c.Key("chev"), leadIcChevronR).Size(sbFoldW, sbFoldW).TextColor(col).Shrink(0), open, 0, 90)
+}
+
+// sbFoldRoom is what a row with a fold keeps free after the arrow: the room
+// its hover buttons take (acts), less what stands in it now. They come out of
+// the title's room, so after a long one they pushed the arrow away from the
+// pointer on its way there, and Archive came under it (X: @LockUrLep). With
+// the room kept, the title ends at the same letter and the arrow stays where
+// it is, whatever the pointer is on.
+func sbFoldRoom(box ui.Element, fold func(), acts, now float32) {
+	if fold != nil && acts > now {
+		box.MarginEnd(acts - now)
+	}
+}
+
+// sbKidsMark is what folds the chats under a chat: not the arrow of the
+// groups, projects and bots, which it was taken for (X: @LockUrLep), but
+// lucide's corner-down-right, the way to the rows below. Folded, it says how
+// many there are.
+func sbKidsMark(c *ui.Context, tip string, open bool, kids int, fg ui.Color) bool {
+	b := ui.ButtonBase(c.Key("lead-fold")).Height(18).MinWidth(sbFoldW+6).Padding(0, 3).Margin(0, -3).Gap(sbNestGap).Radius(radiusSm).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Label(tip).Tooltip(tip)
+	col := fg.Alpha(.55)
+	if b.Hovered() {
+		col = fg
+	}
+	col = fadeColor(b, fgKey{}, col, hoverDuration)
+	b.Children(func() {
+		ui.Icon(c, cmpCornerDownRight).Size(sbFoldW, sbFoldW).TextColor(col).Shrink(0)
+		if n := sbNestCount(open, kids); n != "" {
+			ui.Text(c, n).FontSize(mgTextLabel).LineHeight(1.43).FontFeatures("tnum").TextColor(col).NoWrap().Shrink(0)
+		}
+	})
+	return b.Clicked()
+}
+
+const sbNestGap = 2
+
+func sbNestCount(open bool, kids int) string {
+	if open || kids <= 0 {
+		return ""
+	}
+	return strconv.Itoa(kids)
+}
+
+// sbNestW is the mark's room in the row.
+func sbNestW(c *ui.Context, open bool, kids int) float32 {
+	n := sbNestCount(open, kids)
+	if n == "" {
+		return sbFoldW
+	}
+	w, _ := c.MeasureText(0, ui.Span{Text: n, Size: mgTextLabel})
+	return sbFoldW + sbNestGap + w + 1
+}
+
+// sbNestFold is that mark on a chat with kids rows under it; it reports a
+// click.
+func (a *App) sbNestFold(c *ui.Context, id string, kids int, fg ui.Color) bool {
+	n := &a.leadHub().nest
 	open := !a.leadFolded(id)
 	_, isLg := a.leadHub().legionOps[leadAlmaRef(id)]
 	tip := i18n.T("lead.hideThreads", "Hide its threads")
@@ -241,22 +324,13 @@ func (a *App) sbNestChevron(c *ui.Context, p *theme.Palette, id string, kids int
 			tip = i18n.T("legion.nest.showAgents", "Show squad agents")
 		}
 	}
-	b := ui.ButtonBase(c.Key("lead-fold")).Size(12, 16).Radius(radiusSm).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Label(tip).Tooltip(tip)
-	col := fg.Alpha(.55)
-	if b.Hovered() {
-		col = fg
-	}
-	col = fadeColor(b, fgKey{}, col, hoverDuration)
-	b.Children(func() {
-		ic := ui.Icon(c.Key("chev"), leadIcChevronR).Size(12, 12).TextColor(col)
-		ic.Rotate(ic.AnimateWith(leadChevKey{}, 90*boolf(open), 180*time.Millisecond, ui.CubicBezier(.77, 0, .175, 1)))
-	})
-	if !b.Clicked() {
+	if !sbKidsMark(c, tip, open, kids, fg) {
 		return false
 	}
 	if n.folded == nil {
 		n.folded = map[string]bool{}
 	}
+	a.sbFoldAsk("kids:"+id, !open, 0)
 	n.folded[id] = open
 	a.sbTouch() // the layouts that cache their rows build them again
 	return true

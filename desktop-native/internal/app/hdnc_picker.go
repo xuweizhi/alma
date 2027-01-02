@@ -21,6 +21,7 @@ import (
 type hdncState struct {
 	open bool
 	was  bool
+	host string // the computer it starts on, "" the one picked
 	ws   string // the workspace the chat starts in
 	sel  int    // the highlighted row
 	// asked is the workspace whose agents were last asked for: one inside
@@ -59,16 +60,20 @@ func (a *App) hdncNewChat() bool {
 		s.nc.open = false
 		return true
 	}
-	sel := r.hdsSelected()
+	sel := r.hdsHere(r.hdsSelected())
+	_, _, screen := hdsRouteOf(r.cvRoute())
+	if !screen {
+		sel = r.hdsNewOn(sel) // hds_newtab_host.go
+	}
 	if sel.Store == nil || sel.Host == nil || !sel.State.HerdrOnline {
 		return true // nothing to start on: the side says why
 	}
-	if _, _, screen := hdsRouteOf(r.cvRoute()); screen || len(sel.State.Snapshot.Workspaces) == 0 {
+	if screen || len(sel.State.Snapshot.Workspaces) == 0 {
 		r.hdsOpenNewWorkspace(sel)
 		return true
 	}
 	s.newTabMenu, s.moreMenu, s.hostMenu = false, false, false
-	r.hdncNewChatIn(sel, r.hdncWorkspace(sel), nil)
+	r.hdncNewChatIn(sel, *r.hdsNewTabWs(sel), nil)
 	return true
 }
 
@@ -84,6 +89,9 @@ func (a *App) hdncNewChatIn(sel hdsSel, ws herdr.Workspace, group *herdr.ThreadG
 	}
 	s.newTabMenu = false
 	s.nc = hdncState{open: true, ws: ws.ID, group: group}
+	if sel.Host != nil {
+		s.nc.host = sel.Host.ID
+	}
 	rows := hdncRows(sel.State.Installed)
 	var last string
 	artPrefGet(hdncPrefKind, &last)
@@ -94,24 +102,6 @@ func (a *App) hdncNewChatIn(sel hdsSel, ws herdr.Workspace, group *herdr.ThreadG
 	}
 }
 
-// hdncWorkspace is the workspace in view: the sidebar's project, else the
-// open pane's, else the first.
-func (a *App) hdncWorkspace(sel hdsSel) herdr.Workspace {
-	snap := sel.State.Snapshot
-	if w := a.hdsProjectOf(sel); w != nil {
-		return *w
-	}
-	if pane := snap.FindPane(hdsActivePane(sel, a.cvRoute())); pane != nil {
-		if w := snap.FindWorkspace(pane.WorkspaceID); w != nil {
-			return *w
-		}
-	}
-	if spaces := a.hdsSortedSpaces(sel); len(spaces) > 0 {
-		return spaces[0]
-	}
-	return herdr.Workspace{}
-}
-
 // hdncRows is the installed agents, then Terminal.
 func hdncRows(installed []herdr.AgentKind) []herdr.AgentKindInfo {
 	kinds := herdr.InstalledKinds(installed)
@@ -120,19 +110,20 @@ func hdncRows(installed []herdr.AgentKind) []herdr.AgentKindInfo {
 	return append(rows, herdr.AgentKindInfo{Kind: "", Title: i18n.T("herdr.newTab.terminal", "Terminal")})
 }
 
-// hdncStep moves to the next (or previous) workspace, wrapping.
-func (s *hdncState) step(wss []herdr.Workspace, dir int) {
-	if len(wss) < 2 {
+// step moves to the next (or previous) workspace, wrapping.
+func (s *hdncState) step(stops []hdncStop, dir int) {
+	if len(stops) < 2 {
 		return
 	}
 	i := 0
-	for j := range wss {
-		if wss[j].ID == s.ws {
+	for j := range stops {
+		if stops[j] == (hdncStop{s.host, s.ws}) {
 			i = j
 		}
 	}
-	n := len(wss)
-	s.ws = wss[((i+dir)%n+n)%n].ID
+	n := len(stops)
+	to := stops[((i+dir)%n+n)%n]
+	s.host, s.ws = to.host, to.ws
 }
 
 // hdncStart starts kind in the picked workspace and closes the picker.
@@ -163,7 +154,7 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 	s := &a.hds
 	open := s.nc.open
 	if open {
-		if sel := a.hdsSelected(); sel.Store == nil || !sel.State.HerdrOnline || !a.hdsOn() {
+		if sel := a.hdsOnHost(a.hdsSelected(), s.nc.host); sel.Store == nil || !sel.State.HerdrOnline || !a.hdsOn() {
 			s.nc.open, open = false, false
 		}
 	}
@@ -171,7 +162,12 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 	if !open && !s.nc.was {
 		return
 	}
-	sel := a.hdsSelected()
+	sel := a.hdsOnHost(a.hdsSelected(), s.nc.host)
+	// The workspaces the sidebar lists, unless it was asked for in another.
+	if here := a.hdsHere(sel); here.State.Snapshot.FindWorkspace(s.nc.ws) != nil || sel.State.Snapshot.FindWorkspace(s.nc.ws) == nil {
+		sel = here
+	}
+	stops := a.hdncStops(sel)
 	snap := sel.State.Snapshot
 	rows := hdncRows(sel.State.Installed)
 	s.nc.sel = min(max(s.nc.sel, 0), len(rows)-1)
@@ -181,8 +177,8 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 		ws = &spaces[0]
 		s.nc.ws = ws.ID
 	}
-	if open && s.nc.asked != s.nc.ws {
-		s.nc.asked = s.nc.ws
+	if at := s.nc.host + "\x00" + s.nc.ws; open && s.nc.asked != at {
+		s.nc.asked = at
 		sel.Store.RefreshAgentsIn(s.nc.ws)
 	}
 
@@ -208,7 +204,7 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 			root.Opacity(v)
 		}
 		if open {
-			a.hdncKeys(root, sel, rows, spaces)
+			a.hdncKeys(root, sel, rows, stops)
 		}
 		root.Children(func() {
 			back := ui.Box(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(ui.RGBA(0, 0, 0, 0.2))
@@ -245,7 +241,7 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 			}
 			panel.Children(func() {
 				ui.Column(c).Width(pw - 2).Radius(radiusMd).Background(p.Popover).Clip().TextColor(p.PopoverForeground).Children(func() {
-					a.hdncHeader(c, p, sel, ws, spaces, open)
+					a.hdncHeader(c, p, sel, ws, stops, open)
 					ui.Box(c).Height(1).Shrink(0).Background(p.Border)
 					ui.Column(c.Key("rows")).Padding(4.875).Children(func() {
 						for i, k := range rows {
@@ -257,7 +253,7 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 							}
 						}
 					})
-					a.hdncFooter(c, p, len(spaces) > 1)
+					a.hdncFooter(c, p, len(stops) > 1)
 				})
 			})
 		})
@@ -266,7 +262,7 @@ func (a *App) hdncPicker(c *ui.Context, p *theme.Palette) {
 
 // hdncKeys reads the picker's keys: ↑↓ (and ⌃P/⌃N, ⌃K/⌃J), ↵, 1–9, ←→
 // for the workspace, Esc, and ⌘N again to close.
-func (a *App) hdncKeys(root ui.Element, sel hdsSel, rows []herdr.AgentKindInfo, wss []herdr.Workspace) {
+func (a *App) hdncKeys(root ui.Element, sel hdsSel, rows []herdr.AgentKindInfo, stops []hdncStop) {
 	s := &a.hds
 	move := func(d int) {
 		n := len(rows)
@@ -285,9 +281,9 @@ func (a *App) hdncKeys(root ui.Element, sel hdsSel, rows []herdr.AgentKindInfo, 
 	case root.OverlayShortcut(0, ui.KeyEnd):
 		s.nc.sel = len(rows) - 1
 	case root.OverlayShortcut(0, ui.KeyRight):
-		s.nc.step(wss, 1)
+		s.nc.step(stops, 1)
 	case root.OverlayShortcut(0, ui.KeyLeft):
-		s.nc.step(wss, -1)
+		s.nc.step(stops, -1)
 	case root.OverlayShortcut(0, ui.KeyEnter):
 		a.hdncStart(sel, rows[s.nc.sel].Kind)
 		return
@@ -308,11 +304,15 @@ func (a *App) hdncKeys(root ui.Element, sel hdsSel, rows []herdr.AgentKindInfo, 
 // hdncHeader is the title and, on the right, the workspace's worktree
 // switch when its folder is a git repository (Tab, hds_worktree.go) and
 // the workspace the chat
-// starts in; with more than one, the chevrons (and ←→) go round them.
-func (a *App) hdncHeader(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.Workspace, wss []herdr.Workspace, open bool) {
+// starts in; with more than one, the chevrons (and ←→) go round them. With
+// All computers listed the title names the workspace's computer too.
+func (a *App) hdncHeader(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.Workspace, stops []hdncStop, open bool) {
 	s := &a.hds
 	ui.Row(c.Key("head")).Height(42).Padding(0, 8.125, 0, 13).Gap(6.5).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("herdr.newTab.title", "New chat")).Shrink(0).FontSize(textSm).FontWeight(600).LineHeight(lhSm).TextColor(p.Foreground).NoWrap()
+		if a.hdsAllHostsOn(sel) {
+			hdsNewOnName(c, p, hdsHostName(sel.Host), textXs, 120)
+		}
 		if g := s.nc.group; g != nil {
 			ui.Text(c, g.Name).Shrink(1).MinWidth(0).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).MaxLines(1).Ellipsis("…")
 		}
@@ -339,7 +339,7 @@ func (a *App) hdncHeader(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.
 				a.hdsSetWorktree(sel.Store, ws.ID, !on)
 			}
 		}
-		many := len(wss) > 1
+		many := len(stops) > 1
 		chev := func(key string, icon *ui.SVG, dir int) {
 			b := ui.Row(c.Key(key)).Size(22, 22).Shrink(0).Radius(radiusSm).Justify(ui.Center).AlignItems(ui.Center).
 				Label(i18n.T("herdr.newTab.hintWorkspace", "workspace"))
@@ -351,7 +351,7 @@ func (a *App) hdncHeader(c *ui.Context, p *theme.Palette, sel hdsSel, ws *herdr.
 			b.Transition(colorFade(hoverDuration))
 			b.Children(func() { ui.Icon(c, icon).Size(13, 13).TextColor(fg) })
 			if b.Clicked() && open {
-				s.nc.step(wss, dir)
+				s.nc.step(stops, dir)
 			}
 		}
 		if many {

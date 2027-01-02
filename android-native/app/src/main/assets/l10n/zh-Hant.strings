@@ -53,7 +53,6 @@
 "All %@" = "全部 %@";
 "All Agents · %lld" = "全部 Agent · %lld";
 "All Computers" = "全部電腦";
-"All Spaces · %lld" = "全部空間 · %lld";
 "Archived · %lld" = "已封存 · %lld";
 "All kinds" = "全部類型";
 "Allow" = "允許";
@@ -258,6 +257,7 @@
 "Forget" = "忘記";
 "Forget %@?" = "忘記 %@？";
 "Forget this device" = "忘記此裝置";
+"Rename Device" = "重新命名裝置";
 "Frees %@. Voice input switches back to Apple until you download it again." = "可釋放 %@。在重新下載之前，語音輸入會切回 Apple 的辨識。";
 "From the Volcengine console → Doubao Speech → Streaming Speech Recognition (big model). Keys stay in this device's Keychain; audio goes to Volcengine while you dictate." = "在火山引擎控制台 → 豆包語音 → 串流語音辨識（大模型）中取得。金鑰儲存在本機鑰匙圈中；聽寫時音訊會傳送到火山引擎。";
 "Full screen" = "全螢幕";
@@ -293,6 +293,7 @@
 "Install an iOS runtime in Xcode, or create an emulator in Android Studio on the computer. Other Android emulators don't show here yet." = "請在電腦上的 Xcode 中安裝 iOS 執行階段，或在 Android Studio 中建立模擬器。其他 Android 模擬器暫時不會顯示在這裡。";
 "Installing Herdr Core…" = "正在安裝 Herdr Core…";
 "Interrupted" = "已中斷";
+"Reply interrupted" = "回覆已中斷";
 "It's removed from this chat on your computer too. This can't be undone." = "它也會從電腦上的這個對話中刪除，且無法撤銷。";
 "Keep Safe Mode" = "保持安全模式";
 "Keep on Main List" = "保留在主列表";
@@ -353,6 +354,16 @@
 "New Terminal" = "新增終端";
 "New Workspace" = "新增工作區";
 "Next" = "下次";
+"Next question" = "下一題";
+"Show more events" = "顯示更多事件";
+"%lld of %lld answered" = "已答 %1$lld / %2$lld";
+"Send these answers?" = "提交這些回答？";
+"Not answered" = "未回答";
+"Show more choices" = "顯示更多選項";
+"Trust all" = "全部信任";
+"Trust this hook" = "信任此鉤子";
+"Don't trust" = "不信任";
+"Show the next one" = "看下一個";
 "No Simulators" = "沒有模擬器";
 "No Subagents" = "沒有子 Agent";
 "No Windows" = "沒有視窗";
@@ -391,6 +402,15 @@
 "OK" = "好";
 "Off" = "關";
 "Offline" = "離線";
+"No internet on this phone" = "手機沒有網路";
+" · Reconnects by itself" = " · 恢復後自動重連";
+"The computer is offline" = "電腦已離線";
+"%@ is offline" = "%@ 已離線";
+"Check that it's on and awake, connected to the internet, and running Alma." = "請檢查電腦是否開機、沒有睡眠、已連上網路，並且 Alma 正在執行。";
+"Last online %@" = "上次在線：%@";
+"Offline · last online %@" = "離線 · 上次在線：%@";
+"Loads once this phone is online again" = "手機恢復連線後自動載入";
+"Loads once the computer is back online" = "電腦上線後自動載入";
 "offline" = "離線";
 "Online" = "線上";
 "On" = "開";
@@ -484,6 +504,10 @@
 "Replying to yourself" = "回覆你自己";
 "Report" = "報告";
 "Report results to the chat" = "把結果彙報到對話";
+"Start a new chat when the topic changes" = "換了話題就自動開始新對話";
+"The earlier chat goes to Past Chats." = "之前的對話會放進「過往對話」。";
+"New topic, new chat" = "換了話題，已接著在新對話裡聊";
+"Earlier chat" = "之前的對話";
 "Resize list" = "調整列表寬度";
 "Restart %@" = "重啟 %@";
 "Restart & Continue" = "重啟並繼續";
@@ -728,7 +752,6 @@
 "ran %lld subagents" = "執行了 %lld 個子 Agent";
 "1 other step" = "其他 1 步";
 "%lld other steps" = "其他 %lld 步";
-"Recurring" = "迴圈";
 "Message from @%@" = "來自 @%@ 的訊息";
 "Update Alma on your computer to browse an agent's files." = "更新電腦上的 Alma 後才能瀏覽 Agent 的檔案。";
 "1 tab" = "1 個分頁";
@@ -979,6 +1002,8 @@
 "Mon" = "週一";
 "Monthly on the %@" = "每月 %@";
 "New chat" = "新對話";
+"Use all skills again" = "重新使用全部技能";
+"This chat uses only %@" = "這個對話只使用 %@";
 "No matches for /%@" = "沒有符合 /%@ 的指令";
 "No voice from the Mac (HTTP %lld)" = "Mac 未回傳語音（HTTP %lld）";
 "Nothing matches “%@”" = "沒有符合「%@」的內容";
@@ -1075,6 +1100,8 @@
 
 "Worked for %@" = "用時 %@";
 "Copied" = "已複製";
+"Wrap lines" = "自動換行";
+"Don't wrap lines" = "不換行";
 "Chat deleted" = "已刪除對話";
 "%lld chats deleted" = "已刪除 %lld 個對話";
 
@@ -1180,6 +1207,20 @@
 "Logout from OAuth provider" = "退出 OAuth 供應商登入";
 "Show all keyboard shortcuts" = "檢視所有快速鍵";
 "Show changelog entries" = "檢視更新日誌";
+"Show the session's configuration and token usage" = "檢視工作階段設定和 token 用量";
+"Answer faster, for more of your usage" = "回覆更快，用量也更多";
+"Choose what it may do without asking" = "選擇哪些操作不需詢問";
+"Plan before making changes" = "先做計畫，再動手改";
+"Work until a goal is reached" = "一直做到目標達成";
+"Fork the conversation" = "分叉對話";
+"Rename the conversation" = "重新命名對話";
+"Show the git diff, new files included" = "檢視 git 變更，包括新檔案";
+"List MCP tools" = "列出 MCP 工具";
+"Use a skill" = "使用技能";
+"Show usage and limits" = "檢視用量和額度";
+"Set how hard the model thinks" = "設定模型的思考強度";
+"Run a prompt again and again" = "反覆執行一條提示詞";
+"Find out what goes wrong in this session" = "排查本工作階段的問題";
 
 /* Batch 3: New Replies, ⌘K, the menu bar */
 "New Replies" = "新回覆";
@@ -1192,6 +1233,7 @@
 "Go to Chat…" = "前往對話…";
 "Search Chats" = "搜尋對話";
 "New Chat" = "新對話";
+"New Topic" = "新話題";
 "Error ID: %@" = "錯誤 ID：%@";
 "Inbox" = "收件匣";
 "To Do" = "待辦";
@@ -1341,6 +1383,7 @@
 "This agent's folder isn't on the computer." = "這個 Agent 的資料夾不在電腦上。";
 "Not a git repository" = "不是 Git 儲存庫";
 "Couldn't read git" = "無法讀取 Git";
+"Update Alma on the computer that connects to %@ to see its git here." = "請更新連線到 %@ 的那台電腦上的 Alma，才能在這裡檢視它的 Git。";
 "Discard changes to %@?" = "放棄對 %@ 的更改？";
 "Discard Changes" = "放棄更改";
 "The file will be deleted. This can't be undone." = "這個檔案會被刪除，無法撤銷。";
@@ -1728,6 +1771,15 @@
 "Color (#hex)" = "顏色（#hex）";
 "Accent color (#hex)" = "主題色（#hex）";
 "Role / description" = "角色 / 描述";
+"Role file" = "角色檔案";
+"Search, or paste a GitHub link…" = "搜尋，或貼上 GitHub 連結…";
+"Import %@" = "匯入 %@";
+"Update %@" = "更新 %@";
+"Paste a GitHub link to import role files" = "貼上 GitHub 連結，匯入角色檔案";
+"GitHub has no public repository or branch at this link" = "GitHub 上沒有這個公開儲存庫或分支";
+"Too many role files at once. Link to one of the folders instead." = "角色檔案太多，請改用其中一個資料夾的連結";
+"No role files behind this link" = "這個連結裡沒有角色檔案";
+"GitHub can’t be reached" = "無法連線到 GitHub";
 "Model override (optional)" = "指定模型（選填）";
 "Daily budget USD (empty = inherit)" = "每日預算（美元，留空繼承預設）";
 "Group Chat Memberships" = "群聊成員關係";
@@ -1850,7 +1902,7 @@
 "Add by chat ID…" = "按工作階段 ID 新增…";
 "Chat ID" = "工作階段 ID";
 "Bind" = "綁定";
-"Fold a Lead's chats under it" = "子工作階段預設收在主工作階段下";
+"Fold child chats under their main chat" = "子工作階段預設收在主工作階段下";
 "Show its threads" = "展開子工作階段";
 "Hide its threads" = "收起子工作階段";
 
@@ -1883,7 +1935,11 @@
 "Add It Again" = "重新安裝";
 "Reload the extension once" = "把擴充功能重新載入一次";
 "Press the reload button on Alma's card. After that it updates by itself." = "點一下 Alma 卡片上的重新載入按鈕，以後它會自動更新。";
-"Open this chat in Alma on your computer: the steps and the folder are there." = "在電腦上開啟 Alma 裡的這個對話，那裡有安裝步驟和要拖的資料夾。";
+"Open this chat in Alma on your computer and add it there." = "在電腦上開啟 Alma 裡的這個對話，在那裡新增。";
+"Add to %@" = "新增到 %@";
+"Add by Hand" = "手動新增";
+"Web Store" = "應用程式商店";
+"Add Alma Browser on the page that opened on your computer" = "在電腦上開啟的頁面裡新增 Alma Browser";
 "Coding agents" = "程式設計代理程式";
 "Not installed" = "未安裝";
 "Update" = "更新";
@@ -2011,3 +2067,31 @@
 "OpenAI compatible" = "OpenAI 相容";
 "Keys and Trackpad" = "鍵盤和觸控板";
 "Hide Keys and Trackpad" = "隱藏鍵盤和觸控板";
+"Update Alma on your computer to open several chats with a bot." = "更新電腦上的 Alma 後才能和一個機器人同時開幾個對話。";
+
+/* Bots that ask for a job, and a bot's page (Personal/BotApplicants.swift, BotPage.swift). */
+"Applicants" = "應徵者";
+"Applying" = "來應徵";
+"Applying as %1$@ for %2$@" = "想應徵 %2$@ 的%1$@";
+"Applying as %@" = "想應徵%@";
+"%1$@ for %2$@" = "應徵 %2$@ %1$@";
+"%@ won't ask again" = "%@ 不會再來應徵這個職位";
+"Couldn't look at your projects. Try again later." = "沒能查看你的專案，請稍後再試。";
+"Default model" = "預設模型";
+"Group chats" = "群組聊天";
+"Handle" = "使用者名稱";
+"Hire" = "錄用";
+"Let bots apply" = "讓機器人主動應徵";
+"Look for open positions" = "尋找空缺職位";
+"Looking…" = "正在尋找…";
+"No open positions right now" = "目前沒有空缺職位";
+"Not needed" = "不需要";
+"Once a day Alma looks at what your projects need, and a bot asks to take it on" = "Alma 每天看一次各個專案缺什麼人手，由合適的機器人來應徵";
+"Open positions" = "空缺職位";
+"Optional" = "可不填";
+"Personality" = "性格";
+"Pick a model first, so Alma can look at your projects" = "先選一個模型，Alma 才能查看你的專案";
+"This file can't be read" = "無法讀取這個檔案";
+"What it is good at" = "它擅長什麼";
+"What it will do" = "上任後負責";
+"Bot role" = "職責";

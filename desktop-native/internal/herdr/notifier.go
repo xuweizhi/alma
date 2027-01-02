@@ -2,7 +2,9 @@ package herdr
 
 import (
 	"context"
+	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -298,6 +300,60 @@ type Notifier struct {
 	watched map[string]func()
 	stores  map[string]*Store
 	last    int
+	moved   func(Move)
+}
+
+// Move is an agent that got to work, finished or stopped on the user.
+type Move struct {
+	HostID, PaneID string
+	Now            AgentStatus
+}
+
+// OnMove has fn told every Move of an agent that is not muted, on a
+// background goroutine. What Alert says is a part of these: it leaves out an
+// agent getting to work.
+func (n *Notifier) OnMove(fn func(Move)) {
+	n.mu.Lock()
+	n.moved = fn
+	n.mu.Unlock()
+}
+
+func (n *Notifier) tellMove(m Move) {
+	n.mu.Lock()
+	fn := n.moved
+	n.mu.Unlock()
+	if fn != nil {
+		fn(m)
+	}
+}
+
+// movesBetween is who moved between two snapshots: to asking, from working to
+// done, or to work from rest. since is when each pane took its last status: a
+// done that lasts less than doneSettle is between two tool calls, not a turn's
+// end, so the work after it is not a new start.
+func movesBetween(before map[string]AgentStatus, since map[string]time.Time, s Snapshot, now time.Time) []Pane {
+	var out []Pane
+	for _, p := range s.Panes {
+		was, known := before[p.ID]
+		if p.Agent == "" || known && was == p.AgentStatus || p.IsSnoozed(now.UnixMilli()) {
+			continue
+		}
+		switch p.AgentStatus {
+		case StatusBlocked:
+			if known {
+				out = append(out, p)
+			}
+		case StatusDone:
+			if was == StatusWorking {
+				out = append(out, p)
+			}
+		case StatusWorking:
+			if was != StatusBlocked && !(was == StatusDone && now.Sub(since[p.ID]) < doneSettle) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 // StartNotifier watches reg's hosts, calling alert and badge (either may be
@@ -321,16 +377,11 @@ func (n *Notifier) Stop() {
 }
 
 func (n *Notifier) countBadge() {
-	n.mu.Lock()
-	stores := make(map[string]*Store, len(n.stores))
-	for k, v := range n.stores {
-		stores[k] = v
-	}
-	n.mu.Unlock()
 	total := 0
-	for id, s := range stores {
-		a := n.reg.Activity(id).State()
-		total += AttentionCount(s.State().Snapshot, &a)
+	hosts := n.meshHosts()
+	tellers := MeshTellersOf(hosts)
+	for i, h := range hosts {
+		total += attentionCount(h.State, func(p *Pane) bool { return tellers.Elsewhere(i, p) })
 	}
 	n.mu.Lock()
 	changed := total != n.last
@@ -341,12 +392,42 @@ func (n *Notifier) countBadge() {
 	}
 }
 
+// meshHosts is the computers watched, this one first and the rest always in
+// the same order.
+func (n *Notifier) meshHosts() []MeshHost {
+	n.mu.Lock()
+	stores := maps.Clone(n.stores)
+	n.mu.Unlock()
+	ids := slices.Sorted(maps.Keys(stores))
+	if i := slices.Index(ids, LocalHostID); i > 0 {
+		ids = slices.Insert(slices.Delete(ids, i, i+1), 0, LocalHostID)
+	}
+	out := make([]MeshHost, len(ids))
+	for i, id := range ids {
+		st := stores[id].State()
+		out[i] = MeshHost{id, &st}
+	}
+	return out
+}
+
+// told is panes, changed on hostID, without those another computer tells of.
+func (n *Notifier) told(hostID string, panes []Pane) []Pane {
+	if len(panes) == 0 {
+		return nil
+	}
+	hosts := n.meshHosts()
+	tellers := MeshTellersOf(hosts)
+	at := slices.IndexFunc(hosts, func(h MeshHost) bool { return h.ID == hostID })
+	return slices.DeleteFunc(panes, func(p Pane) bool { return at >= 0 && tellers.Elsewhere(at, &p) })
+}
+
 func (n *Notifier) watch(hostID string, store *Store) func() {
 	var (
 		mu       sync.Mutex
 		statuses map[string]AgentStatus
 		lastSeq  uint64
 		seenAny  bool
+		since    = map[string]time.Time{}
 	)
 	check := func() {
 		s := store.State()
@@ -360,8 +441,14 @@ func (n *Notifier) watch(hostID string, store *Store) func() {
 			return
 		}
 		seenAny, lastSeq = true, s.Seq
-		var fire []Pane
+		var fire, moves []Pane
+		now := time.Now()
 		if statuses != nil {
+			for _, p := range movesBetween(statuses, since, s.Snapshot, now) {
+				if !s.Muted[p.WorkspaceID] && !s.MutedTabs[p.TabID] {
+					moves = append(moves, p)
+				}
+			}
 			for _, p := range NeedsYouBetween(statuses, s.Snapshot) {
 				if s.Muted[p.WorkspaceID] || s.MutedTabs[p.TabID] {
 					continue
@@ -369,11 +456,29 @@ func (n *Notifier) watch(hostID string, store *Store) func() {
 				fire = append(fire, p)
 			}
 		}
+		was := statuses
 		statuses = make(map[string]AgentStatus, len(s.Snapshot.Panes))
 		for _, p := range s.Snapshot.Panes {
 			statuses[p.ID] = p.AgentStatus
+			if st, ok := was[p.ID]; ok && st != p.AgentStatus {
+				since[p.ID] = now
+			}
 		}
 		mu.Unlock()
+		moves, fire = n.told(hostID, moves), n.told(hostID, fire)
+		for _, p := range moves {
+			m := Move{HostID: hostID, PaneID: p.ID, Now: p.AgentStatus}
+			if p.AgentStatus != StatusDone {
+				n.tellMove(m)
+				continue
+			}
+			go func() {
+				time.Sleep(doneSettle)
+				if stillStatus(store.State().Snapshot, m.PaneID, m.Now) {
+					n.tellMove(m)
+				}
+			}()
+		}
 		for _, p := range fire {
 			label := ""
 			for _, h := range n.reg.State().Hosts {

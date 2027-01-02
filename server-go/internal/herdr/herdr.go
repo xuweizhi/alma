@@ -91,6 +91,8 @@ type Service struct {
 	// DoneChanged tells the Go Runtime's hub the updated tab→markedMs map
 	// (done.go); nil: no Done here.
 	DoneChanged DoneChanged
+	// OnTabs hears each TabsSeen, for the inbox.
+	OnTabs func()
 	// MainChats is the panes of swarms' workers and leads' threads, each
 	// with its main chat's (tabwatch.go); nil: none.
 	MainChats func() map[string]string
@@ -124,9 +126,28 @@ type Service struct {
 	SmartCategories *smartclassify.Service
 	// SmartCategoriesChanged broadcasts smart category state changes on /ws/herdr.
 	SmartCategoriesChanged func(ctx context.Context, state *jsonx.Object) error
+	// HandoffPane runs a Herdr-to-Herdr handoff (wired to lead.Service.Handoff).
+	HandoffPane HandoffPaneFunc
+	// QuotaAccounts reads local agent quota snapshots for failover selection.
+	QuotaAccounts func(ctx context.Context) []QuotaSnapshot
+	// DefaultSignedIn reports agents whose default login is known to be signed in.
+	DefaultSignedIn func(ctx context.Context) map[string]bool
+	// OnPaneHandedOff is notified after a pane is handed off to a replacement pane
+	// (used to update linked Bot Goal tasks, etc.).
+	OnPaneHandedOff func(ctx context.Context, oldPane, newPane string)
+
+	// FromPhone says a request is a phone's, or a device's that is let in no
+	// more: these get nothing of another computer's Alma as a whole
+	// (farprefix.go).
+	FromPhone func(r *http.Request) bool
+
+	farSocketHub farSocketHub // sockets the other Almas have here (farsockets.go)
 
 	chatStreamsMu sync.Mutex
 	chatStreams   map[*ChatStream]struct{}
+
+	farImages farImages
+	fileLists fileLists // filesearch.go
 
 	mutes  muteState
 	pins   pinState
@@ -137,6 +158,7 @@ type Service struct {
 	chat   chatState
 	b88State
 	launches launchState     // POST /api/herdr/launch (launch.go)
+	farPRs   farPRs          // InboxPR on other computers (inboxprs.go)
 	prs      prCache         // GET /api/herdr/prs, POST /api/herdr/pr/merge (prs.go)
 	landed   landedCache     // GET /api/herdr/landed (landed.go)
 	pulls    pullCache       // one pull request by its address, for a lead (pull.go)
@@ -153,6 +175,8 @@ type Service struct {
 
 // Register adds the group's Go routes.
 func (s *Service) Register(r *router.Registry) {
+	r.Around(Group, s.farAround) // who answers for a chat on another computer (farroutes.go)
+	s.registerFarPrefix(r)
 	r.Handle(http.MethodGet, "/api/herdr/image/:name", Group, false, s.image)
 	r.Handle(http.MethodGet, "/api/herdr/file", Group, false, s.file)
 	r.Handle(http.MethodPost, "/api/herdr/upload", Group, true, s.upload)
@@ -194,6 +218,7 @@ func (s *Service) Register(r *router.Registry) {
 		r.Handle(http.MethodGet, "/api/herdr/files", Group, false, s.paneFiles)
 		r.Handle(http.MethodGet, "/api/herdr/files/content", Group, false, s.paneFileContent)
 		r.Handle(http.MethodGet, "/api/herdr/files/binary", Group, false, s.paneFileBinary)
+		r.Handle(http.MethodGet, "/api/herdr/files/search", Group, false, s.searchFiles) // filesearch.go
 	}
 	if s.SysInfo != nil {
 		r.Handle(http.MethodGet, "/api/herdr/sysinfo", Group, false, s.sysInfo)
@@ -298,6 +323,9 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
 	}
 	file := filepath.Join(s.dir(), "images", name)
 	st, err := os.Stat(file)
+	if errors.Is(err, fs.ErrNotExist) && r.Header.Get(farAsker) == "" && s.farImage(r.Context(), name, file) {
+		st, err = os.Stat(file)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		end(w, http.StatusNotFound)
 		return nil

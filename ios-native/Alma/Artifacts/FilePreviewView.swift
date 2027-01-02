@@ -1,6 +1,6 @@
 // One file from the workspace. Text gets line numbers and highlighting,
-// Markdown renders like a message (source one tap away), images open into
-// the same lightbox as chat images, documents (PDF, Office, iWork) render
+// Markdown renders like a message (source one tap away), images zoom where
+// they are and open into the same lightbox as chat images, documents (PDF, Office, iWork) render
 // natively from their bytes, HTML and SVG render as pages (source one tap
 // away), audio and video play. Reloads itself when the Mac reports the
 // file changed.
@@ -19,10 +19,12 @@ struct FilePreviewView: View {
     /// As it was sent: shared and opened in the lightbox. Not drawn here, so
     /// it stays packed.
     @State private var image: UIImage?
+    @State private var imageData = Data()
     /// The copy on this page, with the pixels the screen can show of it.
     @State private var shown: UIImage?
-    /// As it was sent, when it is one that moves (a GIF).
-    @State private var moving: Data?
+    /// It is one that moves (a GIF).
+    @State private var moves = false
+    @State private var zoomed = false
     /// A PDF or Office/iWork file, copied to a temp file under its own name.
     /// These were read through the text endpoint and showed as mojibake.
     @State private var document: URL?
@@ -39,6 +41,11 @@ struct FilePreviewView: View {
     /// A temp copy under the file's own name, so the share sheet can hand
     /// it to another app (e.g. a `.conf` straight into Surge).
     @State private var shareURL: URL?
+    /// A text longer than the preview is fetched whole once Share is
+    /// tapped. Its button used to go missing (GitHub: #1737).
+    @State private var fetching = false
+    @State private var shared: ExportedFiles?
+    @State private var shareError: String?
     @Environment(Lightbox.self) private var lightbox: Lightbox?
     /// In the workspace sheet: an HTML page opens in the computer's browser.
     @Environment(\.openPageInBrowser) private var openPageInBrowser
@@ -68,7 +75,9 @@ struct FilePreviewView: View {
                     Button("Try Again") { Task { await load() } }
                 }
             } else if let image {
-                imageBody(image)
+                PicturePage(name: name, image: shown ?? image, data: imageData, moves: moves, zoomed: $zoomed) {
+                    lightbox?.show(image, url: path, data: imageData)
+                }
             } else if let document {
                 if isMedia {
                     MediaPlayerView(url: document)
@@ -115,9 +124,15 @@ struct FilePreviewView: View {
         .background(Theme.Surface.background.ignoresSafeArea())
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
+        // Moving a zoomed picture down doesn't take its sheet away.
+        .interactiveDismissDisabled(zoomed)
         .alert("Couldn't open in the browser", isPresented: Binding(get: { browserError != nil }, set: { if !$0 { browserError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(browserError ?? "") }
+        .alert("Couldn't get the files", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(shareError ?? "") }
+        .sheet(item: $shared) { ActivitySheet(urls: $0.urls).presentationDetents([.medium, .large]) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if fileQuote != nil, let content, !content.tooLarge, !content.content.isEmpty {
@@ -176,10 +191,21 @@ struct FilePreviewView: View {
                         Label("Share file", systemImage: "square.and.arrow.up")
                     }
                     .accessibilityLabel("Share file")
+                } else if content != nil {
+                    Button {
+                        Haptics.selection()
+                        Task { await shareWhole() }
+                    } label: {
+                        if fetching { ProgressView() } else { Label("Share file", systemImage: "square.and.arrow.up") }
+                    }
+                    .disabled(fetching)
+                    .accessibilityLabel("Share file")
+                    .accessibilityIdentifier("filePreview.shareWhole")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if let content, !content.tooLarge {
+                // Of a file longer than the preview it would copy only the start.
+                if let content, !content.tooLarge, !content.truncated {
                     Button {
                         UIPasteboard.general.string = content.content
                         Haptics.impact(.light)
@@ -201,20 +227,6 @@ struct FilePreviewView: View {
             if let fileQuote, let content {
                 FileQuoteSheet(text: content.content, path: path, onPick: fileQuote)
             }
-        }
-    }
-
-    private func imageBody(_ image: UIImage) -> some View {
-        GeometryReader { geo in
-            Button {
-                lightbox?.show(image, url: path, data: moving)
-            } label: {
-                PlayingImage(image: shown ?? image, moving: moving)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .frame(maxWidth: geo.size.width - Theme.Spacing.gutter * 2, maxHeight: geo.size.height - 32)
-                    .frame(width: geo.size.width, height: geo.size.height)
-            }
-            .buttonStyle(.pressable)
         }
     }
 
@@ -241,6 +253,16 @@ struct FilePreviewView: View {
         return url
     }
 
+    private func shareWhole() async {
+        fetching = true
+        defer { fetching = false }
+        do {
+            shared = ExportedFiles(urls: try await FileExport.download(ws, [path]))
+        } catch {
+            shareError = error.localizedDescription
+        }
+    }
+
     private func load(quiet: Bool = false) async {
         if !quiet { loading = true }
         do {
@@ -248,9 +270,10 @@ struct FilePreviewView: View {
                 let data = try await ws.fileBytes(path)
                 guard let img = UIImage(data: data) else { throw APIError(status: 0, message: String(localized: "Not a readable image.")) }
                 let screen = UIScreen.main.nativeBounds.size
-                (shown, moving) = await Task.detached(priority: .userInitiated) {
-                    (ImageCache.decode(data, box: screen, zoom: 1), MovingPicture.moves(data) ? data : nil)
+                (shown, moves) = await Task.detached(priority: .userInitiated) {
+                    (ImageCache.decode(data, box: screen, zoom: 1), MovingPicture.moves(data))
                 }.value
+                imageData = data
                 image = img
             } else if isDocument || isMedia {
                 let data = try await ws.fileBytes(path)
@@ -436,7 +459,7 @@ private struct MediaPlayerView: View {
     @State private var player: AVPlayer?
 
     var body: some View {
-        VideoPlayer(player: player)
+        FilePlayerView(player: player)
             .background(Color.black)
             .onAppear {
                 player = AVPlayer(url: url)

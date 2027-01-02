@@ -209,7 +209,7 @@ func hdcFakeHerdr(t *testing.T, fx *hdcFixture, more ...func(*http.ServeMux)) *h
 			return
 		}
 		defer c.CloseNow()
-		if hdcE2EChatPush != nil && r.URL.Query().Get("pane") == "p1" {
+		if hdcE2EChatPush != nil && r.URL.Query().Get("pane") == hdcE2EChatPushPane {
 			for {
 				select {
 				case m := <-hdcE2EChatPush:
@@ -238,6 +238,9 @@ var hdcE2ESnapPush chan string
 // hdcE2EChatPush, when set, takes messages for p1's chat socket to send:
 // a reply growing as the agent streams it.
 var hdcE2EChatPush chan []byte
+
+// hdcE2EChatPushPane is the pane whose stream hdcE2EChatPush feeds.
+var hdcE2EChatPushPane = "p1"
 
 // hdcE2EDock puts the artifacts dock right of the pane, as the window's
 // row does (view.go).

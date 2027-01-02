@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/alma/desktop-native/internal/api"
 )
 
 // provKindsList is a provider of each kind the page draws.
@@ -42,7 +44,7 @@ func provKindsHarness(t *testing.T, h int) *settingsHarness {
 // report 2026-12-08: a band twice the stack's gap on the Magpie card).
 func TestSettingsProvidersKinds(t *testing.T) {
 	prev := frQsProbe
-	frQsProbe = func() []string { return nil }
+	frQsProbe = func(*api.Client) []string { return nil }
 	t.Cleanup(func() { frQsProbe = prev })
 	for _, x := range []struct {
 		id    string

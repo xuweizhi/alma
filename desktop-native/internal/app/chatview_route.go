@@ -56,9 +56,10 @@ type cvState struct {
 	provChecked bool
 	provModels  int
 	provNone    bool
-	provKnown   bool      // the provider list has been fetched
-	provDirty   bool      // providers changed; refetch on the next frame
-	qs          frQsState // fr_quicksetup.go
+	provList    []api.Provider // the providers a model can be had from (frQsUsable)
+	provKnown   bool           // the provider list has been fetched
+	provDirty   bool           // providers changed; refetch on the next frame
+	qs          frQsState      // fr_quicksetup.go
 
 	date cvDate
 }
@@ -79,6 +80,13 @@ func (a *App) cvRoute() string {
 
 // cvEnter shows a route without recording history.
 func (a *App) cvEnter(route string) {
+	if was := a.cvRoute() == ibxRoute; was != (route == ibxRoute) {
+		if was {
+			a.ibxLeft(false)
+		} else {
+			defer a.ibxEnter()
+		}
+	}
 	a.cvTeamRoute(route) // chatview_team.go: open/close the /ws/team socket
 	if strings.HasPrefix(route, "/") {
 		a.openThread("")

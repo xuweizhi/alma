@@ -489,7 +489,13 @@ func TestD6NewMainReusesUnusedMain(t *testing.T) {
 	f.mu.Unlock()
 	a.threads = append(a.threads, api.Thread{ID: "phone", Title: api.NewThreadTitle, UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
 	delete(a.states, "phone")
+	was := "new1"
+	a.bots.bots = []api.BotProfile{{ID: "alma", IsDefault: true, Enabled: true, DmThreadID: &was}}
 	a.persMainSet("phone", nil)
+	// Alma's bot is in it at once, so "/" offers /new there (GitHub: #1768).
+	if b := a.botDMFor("phone"); b == nil || !b.IsDefault {
+		t.Fatalf("the new main conversation is no bot's chat: %+v", b)
+	}
 	a.navigate("old")
 	frames(tt, 10)
 	delete(a.states, "phone")

@@ -5,7 +5,7 @@ import SwiftUI
 
 // MARK: - Helpers
 
-private func botTr(_ key: String) -> String {
+func botTr(_ key: String) -> String {
     String(localized: String.LocalizationValue(key))
 }
 
@@ -881,6 +881,8 @@ struct BotsDirectoryView: View {
     @State private var busy = false
     @State private var errorText: String?
     @State private var pendingDelete: BotProfile?
+    @State private var applicant: BotProposal?
+    @State private var note: UndoNote?
 
     var body: some View {
         List {
@@ -905,167 +907,34 @@ struct BotsDirectoryView: View {
             }
 
             if !app.bots.pendingProposals.isEmpty {
-                Section("Pending Bot Proposals") {
-                    ForEach(app.bots.pendingProposals) { prop in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                BotAvatarCircle(avatar: prop.avatar, fallback: prop.name, colorHex: prop.color, size: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(prop.name).font(.subheadline.weight(.semibold))
-                                    if !prop.description.isEmpty {
-                                        Text(prop.description).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    if !prop.reason.isEmpty {
-                                        Text(prop.reason).font(.caption2).foregroundStyle(.tertiary)
-                                    }
-                                }
+                Section("Applicants") {
+                    ForEach(app.bots.pendingProposals) { p in
+                        Button { applicant = p } label: { BotApplicantRow(proposal: p) }
+                            .accessibilityIdentifier("applicant-\(p.slug)")
+                            .swipeActions {
+                                Button("Not needed") { refuse(p) }.tint(Theme.Swipe.neutral)
                             }
-                            HStack(spacing: 10) {
-                                Button("Approve") { decideProposal(prop.id, approve: true) }
-                                    .buttonStyle(.borderedProminent).foregroundStyle(Theme.Palette.primaryForeground)
-                                    .controlSize(.small)
-                                    .disabled(busy)
-                                Button("Decline", role: .destructive) { decideProposal(prop.id, approve: false) }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .disabled(busy)
+                            .contextMenu {
+                                Button { hire(p) } label: { Label("Hire", systemImage: "checkmark") }
+                                Button { refuse(p) } label: { Label("Not needed", systemImage: "xmark") }
                             }
-                        }
-                        .padding(.vertical, 2)
+                            .disabled(busy)
                     }
                 }
             }
 
-            Section {
-                ForEach(app.bots.bots) { bot in
-                    HStack(spacing: 10) {
-                        NavigationLink {
-                            BotDetailView(bot: bot, onOpenThread: onOpenThread)
-                        } label: {
-                            HStack(spacing: 10) {
-                                BotAvatarCircle(avatar: bot.avatar, fallback: bot.slug, colorHex: bot.color, size: 32, mood: app.botMood(bot))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(bot.name)
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(Theme.Text.primary)
-                                        if bot.isDefault {
-                                            Text("Default")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(Theme.accent)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(Theme.accent.opacity(0.12), in: Capsule())
-                                        }
-                                        if !bot.enabled {
-                                            Text("Off")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    // The harness and model come before the
-                                    // description, which wraps.
-                                    Text(["@\(bot.slug)", app.botRuns(name: bot.name, model: bot.model, dmThreadId: bot.dmThreadId),
-                                          bot.description.isEmpty ? nil : bot.description].compactMap { $0 }.joined(separator: " · "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                        Button {
-                            openDM(bot)
-                        } label: {
-                            Image(systemName: "bubble.left.fill")
-                                .font(.caption)
-                                .foregroundStyle(Theme.accent)
-                                .frame(width: 30, height: 30)
-                                .background(Theme.accent.opacity(0.12), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(busy || !bot.enabled)
-                        .accessibilityLabel("Chat with \(bot.name)")
-                    }
-                    .swipeActions {
-                        if !bot.isDefault {
-                            Button("Delete", role: .destructive) { pendingDelete = bot }
-                                .tint(Theme.Swipe.destructive)
-                        }
-                    }
-                    .contextMenu {
-                        Button {
-                            openDM(bot)
-                        } label: {
-                            Label("Open 1:1 Chat", systemImage: "bubble.left")
-                        }
-                        .disabled(busy || !bot.enabled)
-                        if !bot.isDefault {
-                            Button(role: .destructive) {
-                                pendingDelete = bot
-                            } label: {
-                                Label("Delete Bot", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-                Button {
-                    showNewBot = true
-                } label: {
-                    Label("New Bot", systemImage: "plus")
-                }
-            } header: {
-                Text("Personal Bots")
-            } footer: {
-                Text("Each bot has its own SOUL, isolated memory, and 1:1 chat. Bots can also join collaborative rooms and group chats.")
+            Section("Bots") {
+                ForEach(app.bots.bots) { bot in botRow(bot) }
+                newRow("New Bot") { showNewBot = true }
             }
 
-            Section {
-                if app.bots.rooms.isEmpty {
-                    Text("No collaborative rooms yet.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(app.bots.rooms) { room in
-                        Button {
-                            openThread(room.threadId)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "person.3.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.accent)
-                                    .frame(width: 28, height: 28)
-                                    .background(Theme.accent.opacity(0.12), in: Circle())
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(room.title)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Theme.Text.primary)
-                                    let slugs = room.members.map { "@\($0.slug)" }.joined(separator: ", ")
-                                    Text("\(slugs)\(room.paused ? " · \(botTr("Paused"))" : "")")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .swipeActions {
-                            Button("Delete", role: .destructive) { deleteRoom(room.threadId) }
-                                .tint(Theme.Swipe.destructive)
-                        }
-                    }
-                }
-                Button {
-                    showNewRoom = true
-                } label: {
-                    Label("New Bot Room", systemImage: "plus")
-                }
-                .disabled(app.bots.bots.isEmpty)
-            } header: {
-                Text("Collaborative Bot Rooms")
+            Section("Rooms") {
+                ForEach(app.bots.rooms) { room in roomRow(room) }
+                newRow("New Bot Room") { showNewRoom = true }
+                    .disabled(app.bots.bots.isEmpty)
             }
+
+            BotPositionsSection()
         }
         .scrollContentBackground(.hidden)
         .background(Theme.Surface.grouped)
@@ -1078,6 +947,25 @@ struct BotsDirectoryView: View {
         .task {
             await app.bots.refresh(app.api)
         }
+        .overlay(alignment: .bottom) {
+            if let note {
+                UndoToast(text: note.text, undo: note.undo.map { undo in {
+                    Haptics.selection()
+                    withAnimation(Motion.snappy) {
+                        undo()
+                        self.note = nil
+                    }
+                } })
+                .id(note.id)
+                .padding(.bottom, 8)
+            }
+        }
+        .task(id: note?.id) {
+            guard note != nil else { return }
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            withAnimation(Motion.snappy) { note = nil }
+        }
         .toolbar {
             if app.canOrderBots {
                 ToolbarItem(placement: .primaryAction) {
@@ -1085,10 +973,11 @@ struct BotsDirectoryView: View {
                 }
             }
         }
-        .sheet(isPresented: $showOrder) { BotsOrderView() }
-        .sheet(isPresented: $showNewBot) {
-            CreateBotSheet()
+        .sheet(item: $applicant) { p in
+            BotApplicantSheet(proposal: p, onHired: openThread, onRefused: show)
         }
+        .sheet(isPresented: $showOrder) { BotsOrderView() }
+        .sheet(isPresented: $showNewBot) { CreateBotSheet(onCreated: openDM) }
         .confirmationDialog(
             pendingDelete.map { botDeleteTitle($0.name) } ?? "",
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -1103,6 +992,139 @@ struct BotsDirectoryView: View {
             CreateRoomSheet(onCreated: { tid in
                 openThread(tid)
             })
+        }
+    }
+
+    /// The row that makes one more, its words under the names above it.
+    private func newRow(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: SettingsGrid.rowGapX) {
+                Image(systemName: "plus").frame(width: 36)
+                Text(title)
+            }
+        }
+    }
+
+    /// A bot: its page behind the row, its chat behind the bubble. The bubble
+    /// stands beside the link, not in it, or VoiceOver reads one button for
+    /// both; the chevron is drawn here so it stays at the row's end.
+    private func botRow(_ bot: BotProfile) -> some View {
+        HStack(spacing: 0) {
+            NavigationLink {
+                BotDetailView(bot: bot, onOpenThread: onOpenThread)
+            } label: {
+                HStack(spacing: SettingsGrid.rowGapX) {
+                    BotAvatarCircle(avatar: bot.avatar, fallback: bot.slug, colorHex: bot.color, size: 36, mood: app.botMood(bot))
+                        .opacity(bot.enabled ? 1 : 0.5)
+                    VStack(alignment: .leading, spacing: SettingsGrid.subtitleGapY) {
+                        HStack(spacing: 6) {
+                            Text(bot.name).foregroundStyle(Theme.Text.primary).lineLimit(1)
+                            if bot.isDefault { Text("Default").font(.footnote).foregroundStyle(Theme.Text.secondary) }
+                            if !bot.enabled { Text("Off").font(.footnote).foregroundStyle(Theme.Text.secondary) }
+                        }
+                        // The harness and model come before the
+                        // description, which wraps.
+                        Text(["@\(bot.slug)", app.botRuns(name: bot.name, model: bot.model, dmThreadId: bot.dmThreadId),
+                              bot.description.isEmpty ? nil : bot.description].compactMap { $0 }.joined(separator: " · "))
+                            .font(.footnote)
+                            .foregroundStyle(Theme.Text.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .navigationLinkIndicatorVisibility(.hidden)
+            Button {
+                openDM(bot)
+            } label: {
+                Image(systemName: "bubble.left")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Text.secondary)
+                    .frame(width: 44, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(busy || !bot.enabled)
+            .opacity(bot.enabled ? 1 : 0.4)
+            .accessibilityLabel("Chat with \(bot.name)")
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.Text.tertiary)
+                .accessibilityHidden(true)
+        }
+        .swipeActions {
+            if !bot.isDefault {
+                Button("Delete", role: .destructive) { pendingDelete = bot }
+                    .tint(Theme.Swipe.destructive)
+            }
+        }
+        .contextMenu {
+            Button {
+                openDM(bot)
+            } label: {
+                Label("Open 1:1 Chat", systemImage: "bubble.left")
+            }
+            .disabled(busy || !bot.enabled)
+            if !bot.isDefault {
+                Button(role: .destructive) {
+                    pendingDelete = bot
+                } label: {
+                    Label("Delete Bot", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func roomRow(_ room: BotRoom) -> some View {
+        Button {
+            openThread(room.threadId)
+        } label: {
+            HStack(spacing: SettingsGrid.rowGapX) {
+                RoomFace(members: room.members)
+                    .scaleEffect(36 / ChatHome.face)
+                    .frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: SettingsGrid.subtitleGapY) {
+                    Text(room.title).foregroundStyle(Theme.Text.primary).lineLimit(1)
+                    let slugs = room.members.map { "@\($0.slug)" }.joined(separator: ", ")
+                    Text("\(slugs)\(room.paused ? " · \(botTr("Paused"))" : "")")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.Text.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: SettingsGrid.trailingMinX)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.Text.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .swipeActions {
+            Button("Delete", role: .destructive) { deleteRoom(room.threadId) }
+                .tint(Theme.Swipe.destructive)
+        }
+    }
+
+    private func show(_ note: UndoNote) {
+        withAnimation(Motion.snappy) { self.note = note }
+    }
+
+    private func refuse(_ p: BotProposal) {
+        Haptics.selection()
+        app.bots.refuse(p, api: app.api, said: show)
+    }
+
+    /// As it applied, without the sheet.
+    private func hire(_ p: BotProposal) {
+        guard let api = app.api else { return }
+        busy = true
+        errorText = nil
+        Task {
+            defer { busy = false }
+            do {
+                if let chat = try await app.bots.hire(p, api: api) { openThread(chat) }
+            } catch {
+                errorText = error.localizedDescription
+            }
         }
     }
 
@@ -1126,21 +1148,6 @@ struct BotsDirectoryView: View {
                 let tid = try await api.openBotDM(bot.id)
                 await app.bots.refresh(api)
                 openThread(tid)
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func decideProposal(_ id: String, approve: Bool) {
-        guard let api = app.api else { return }
-        busy = true
-        errorText = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await api.decideBotProposal(id, approve: approve)
-                await app.bots.refresh(api)
             } catch {
                 errorText = error.localizedDescription
             }
@@ -1181,382 +1188,11 @@ struct BotsDirectoryView: View {
     }
 }
 
-// MARK: - Bot Detail, SOUL Editor & Group Memberships
-
-struct BotDetailView: View {
-    @AppEnvironment private var app
-    @Environment(\.dismiss) private var dismiss
-    let bot: BotProfile
-    var onOpenThread: (() -> Void)? = nil
-
-    @State private var name: String
-    @State private var avatar: String
-    @State private var color: String
-    @State private var description: String
-    @State private var model: String
-    @State private var budgetText: String
-    @State private var enabled: Bool
-    @State private var soul: String = ""
-    @State private var user: String?
-    @State private var showUser = false
-    @State private var groups: [BotGroupMembership] = []
-    @State private var loaded = false
-    @State private var busy = false
-    @State private var message: String?
-    @State private var errorText: String?
-    @State private var showJoinGroup = false
-    @State private var showBindChannel = false
-    @State private var channels: [BotChannelBinding]
-    @State private var confirmDelete = false
-    @State private var page: BotPageModel
-
-    init(bot: BotProfile, onOpenThread: (() -> Void)? = nil) {
-        self.bot = bot
-        self.onOpenThread = onOpenThread
-        _name = State(initialValue: bot.name)
-        _avatar = State(initialValue: bot.avatar ?? "")
-        _color = State(initialValue: bot.color ?? "")
-        _description = State(initialValue: bot.description)
-        _model = State(initialValue: bot.model ?? "")
-        _budgetText = State(initialValue: bot.dailyBudgetUsd.map { String($0) } ?? "")
-        _enabled = State(initialValue: bot.enabled)
-        _channels = State(initialValue: bot.channels)
-        _page = State(initialValue: BotPageModel(botId: bot.id, isDefault: bot.isDefault, proactive: bot.proactive))
-    }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            form
-                #if DEBUG
-                // ALMA_DEV_BOT_SCROLL=channels: the shot rig's view of the bound chats.
-                .task {
-                    if let to = ProcessInfo.processInfo.environment["ALMA_DEV_BOT_SCROLL"] {
-                        try? await Task.sleep(for: .milliseconds(400))
-                        proxy.scrollTo(to, anchor: .top)
-                    }
-                }
-                #endif
-        }
-    }
-
-    private var form: some View {
-        Form {
-            if let errorText {
-                Text(errorText).font(.footnote).foregroundStyle(Theme.Text.destructive)
-            }
-            if let message {
-                Text(LocalizedStringKey(message)).font(.footnote).foregroundStyle(Theme.accent)
-            }
-
-            Section {
-                Button {
-                    openDM()
-                } label: {
-                    Label("Open 1:1 Chat with \(name)", systemImage: "bubble.left.and.bubble.right.fill")
-                }
-                .disabled(busy || !enabled)
-            }
-
-            if page.routinesSupported {
-                BotRoutinesSection(botName: name, channels: channels, model: page)
-            }
-            if page.memorySupported {
-                BotMemorySection(bot: bot, model: page)
-            }
-
-            Section("Avatar") {
-                BotAvatarPickerView(avatar: $avatar, color: $color, seed: bot.slug)
-            }
-
-            Section {
-                TextField("Name", text: $name)
-                TextField("Description", text: $description, axis: .vertical).lineLimit(2...4)
-                TextField("Model override (optional)", text: $model)
-                    .textInputAutocapitalization(.never)
-                TextField("Daily budget USD (empty = inherit)", text: $budgetText)
-                    .keyboardType(.decimalPad)
-                if !bot.isDefault {
-                    Toggle("Enabled", isOn: $enabled)
-                        .toggleStyle(.almaSwitch)
-                }
-                Button("Save Profile") { saveProfile() }
-                    .disabled(busy)
-            } header: {
-                Text("Profile")
-            } footer: {
-                // What the profile runs it on, as the model is typed.
-                if let runs = app.botRuns(name: name, model: model, dmThreadId: bot.dmThreadId) { Text(runs) }
-            }
-
-            Section("SOUL.md") {
-                if !loaded {
-                    ProgressView()
-                } else {
-                    TextEditor(text: $soul)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(minHeight: 160)
-                    Button("Save SOUL") { saveSoul() }
-                        .disabled(busy)
-                }
-            }
-
-            if user != nil {
-                Section {
-                    DisclosureGroup("Who it talks with (USER.md)", isExpanded: $showUser) {
-                        TextField(
-                            "Their name, how to address them… Empty: your own profile.",
-                            text: Binding(get: { user ?? "" }, set: { user = $0 }), axis: .vertical
-                        )
-                        .lineLimit(3...10)
-                        Button("Save") { saveUser() }
-                            .disabled(busy)
-                    }
-                }
-            }
-
-            Section {
-                ForEach(channels) { ch in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(ch.displayName).font(.subheadline.weight(.medium))
-                            Text(botPlatformLabel(ch.platform)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Unbind", role: .destructive) { unbindChannel(ch) }
-                            .font(.caption.weight(.semibold))
-                            .disabled(busy)
-                    }
-                }
-                Button {
-                    showBindChannel = true
-                } label: {
-                    Label("Bind a Chat", systemImage: "plus")
-                }
-            } header: {
-                Text("Channels")
-            } footer: {
-                Text("Chats here continue this bot's conversation in Alma — one context everywhere.")
-            }
-            .id("channels")
-
-            Section {
-                if groups.isEmpty {
-                    Text("Not joined to any group chats.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(groups) { g in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(g.targetName).font(.subheadline.weight(.medium))
-                                Text("\(botPlatformLabel(g.platform)) · \(botTr(g.modeLabel))").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Leave", role: .destructive) { leaveGroup(g.id) }
-                                .font(.caption.weight(.semibold))
-                                .disabled(busy)
-                        }
-                    }
-                }
-                Button {
-                    showJoinGroup = true
-                } label: {
-                    Label("Join Group Chat", systemImage: "plus")
-                }
-            } header: {
-                Text("Group Chat Memberships")
-            } footer: {
-                Text("Join this bot to Alma Team channels or external Telegram, Discord, Feishu, or WeChat groups.")
-            }
-
-            if !bot.isDefault {
-                Section {
-                    Button("Delete Bot", role: .destructive) { confirmDelete = true }
-                        .disabled(busy)
-                }
-            }
-        }
-        .navigationTitle(name)
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await loadDetail() }
-        .task(id: app.connectionGeneration) {
-            #if DEBUG
-            if app.bots.devSeeded || ProcessInfo.processInfo.environment["ALMA_DEV_SCREEN"] == "bots" {
-                page.devSeed(channels: channels)
-                return
-            }
-            #endif
-            await page.load(app.api)
-        }
-        .refreshable {
-            await loadDetail()
-            await page.load(app.api)
-        }
-        .modifier(BotRoutinePresentations(bot: bot, channels: channels, model: page))
-        .sheet(isPresented: $showJoinGroup) {
-            JoinGroupSheet(bot: bot, onJoined: { Task { await loadDetail() } })
-        }
-        .sheet(isPresented: $showBindChannel) {
-            BindChannelSheet(bot: bot, bound: Set(channels.map(\.id)), onBound: { channels = $0.channels })
-        }
-        .confirmationDialog(botDeleteTitle(bot.name), isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete Bot", role: .destructive) { deleteBot() }
-        } message: {
-            Text(botDeleteMessage)
-        }
-    }
-
-    private func loadDetail() async {
-        guard let api = app.api else { return }
-        do {
-            let detail = try await api.botDetail(bot.id)
-            soul = detail.soul
-            if user == nil { // read again, it would take what was typed
-                user = detail.user
-                showUser = detail.user?.isEmpty == false
-            }
-            groups = detail.groups
-            channels = detail.bot.channels
-            loaded = true
-        } catch {
-            errorText = error.localizedDescription
-            loaded = true
-        }
-    }
-
-    private func openDM() {
-        guard let api = app.api else { return }
-        busy = true
-        Task {
-            defer { busy = false }
-            do {
-                let tid = try await api.openBotDM(bot.id)
-                await app.bots.refresh(api)
-                onOpenThread?()
-                app.requestedPush = true
-                app.requestedThreadId = tid
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func saveProfile() {
-        guard let api = app.api else { return }
-        busy = true
-        errorText = nil
-        message = nil
-        var obj: [String: JSONValue] = [
-            "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "avatar": avatar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .null : .string(avatar.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "color": color.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .null : .string(color.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "model": model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .null : .string(model.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "enabled": .bool(enabled),
-        ]
-        let trimmedBudget = budgetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedBudget.isEmpty {
-            obj["dailyBudgetUsd"] = .null
-        } else if let v = Double(trimmedBudget), v >= 0 {
-            obj["dailyBudgetUsd"] = .number(v)
-        }
-        Task {
-            defer { busy = false }
-            do {
-                _ = try await api.updateBot(bot.id, body: .object(obj))
-                await app.bots.refresh(api)
-                message = "Saved"
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func saveSoul() {
-        guard let api = app.api else { return }
-        busy = true
-        errorText = nil
-        message = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await api.updateBotSoul(bot.id, content: soul)
-                message = "SOUL saved"
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func saveUser() {
-        guard let api = app.api, let user else { return }
-        busy = true
-        errorText = nil
-        message = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await api.updateBotUser(bot.id, content: user)
-                message = "Saved"
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func leaveGroup(_ membershipId: String) {
-        guard let api = app.api else { return }
-        busy = true
-        errorText = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await api.leaveBotGroup(bot.id, targetOrMembershipId: membershipId)
-                await loadDetail()
-                await app.bots.refresh(api)
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func unbindChannel(_ ch: BotChannelBinding) {
-        guard let api = app.api else { return }
-        busy = true
-        errorText = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await api.unbindBotChannel(bot.id, platform: ch.platform, chatId: ch.chatId)
-                channels.removeAll { $0.id == ch.id }
-                await app.bots.refresh(api)
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-
-    private func deleteBot() {
-        guard let api = app.api else { return }
-        busy = true
-        Task {
-            defer { busy = false }
-            do {
-                try await api.deleteBot(bot.id)
-                await app.bots.refresh(api)
-                dismiss()
-            } catch {
-                errorText = error.localizedDescription
-            }
-        }
-    }
-}
-
 // MARK: - Bind Channel Sheet
 
 /// The chats Alma knows (Telegram, Discord, Feishu, Lark, WeChat) to bind
 /// to the bot; one bound to another bot shows its owner and moves here.
-private struct BindChannelSheet: View {
+struct BindChannelSheet: View {
     @AppEnvironment private var app
     @Environment(\.dismiss) private var dismiss
     let bot: BotProfile
@@ -1659,7 +1295,7 @@ private struct BindChannelSheet: View {
 
 // MARK: - Join Group Sheet
 
-private struct JoinGroupSheet: View {
+struct JoinGroupSheet: View {
     @AppEnvironment private var app
     @Environment(\.dismiss) private var dismiss
     let bot: BotProfile
@@ -1763,107 +1399,108 @@ private struct JoinGroupSheet: View {
 
 // MARK: - Create Bot & Create Room Sheets
 
-struct CreateBotSheet: View {
+/// The computer's role files, to search and take one for a new bot. A GitHub
+/// link in the search brings the role files behind it to the computer.
+struct BotRolePicker: View {
+    @Binding var files: BotRoleFiles
+    let picked: BotRole?
+    var onPick: (BotRole) -> Void
     @AppEnvironment private var app
     @Environment(\.dismiss) private var dismiss
-    /// Told of the new bot as the sheet closes: a room adds it as a member.
-    var onCreated: (BotProfile) -> Void = { _ in }
+    @State private var search = ""
+    /// What is under way for a link.
+    @State private var busy: Change?
+    @State private var failure: String?
 
-    @State private var name = ""
-    @State private var slug = ""
-    @State private var avatar = "f:orb:calm"
-    @State private var color = BotAvatarColor.defaultHex
-    @State private var description = ""
-    @State private var busy = false
-    @State private var error: String?
+    private enum Change { case bringIn, remove }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let error {
-                    Text(error).font(.footnote).foregroundStyle(Theme.Text.destructive)
-                }
-                Section("Avatar") {
-                    BotAvatarPickerView(avatar: $avatar, color: $color, seed: "new")
-                }
-                Section("Custom Bot") {
-                    TextField("Name (e.g. Research Bot)", text: $name)
-                    TextField("Handle / slug (optional)", text: $slug)
-                        .textInputAutocapitalization(.never)
-                    TextField("Role / description", text: $description, axis: .vertical).lineLimit(2...4)
-                    Button("Create Bot") { createCustom() }
-                        .disabled(busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if !app.bots.templates.isEmpty {
-                    Section("From Template") {
-                        ForEach(app.bots.templates) { tpl in
-                            Button {
-                                createFromTemplate(tpl.id)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    BotAvatarCircle(avatar: tpl.avatar, fallback: tpl.id, colorHex: tpl.color, size: 28)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(tpl.name).foregroundStyle(Theme.Text.primary)
-                                        Text(tpl.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "plus.circle.fill").foregroundStyle(Theme.accent)
-                                }
+        let link = files.repositories == nil ? nil : BotRole.repository(in: search)
+        let rows = link == nil ? BotRole.matching(search, in: files.roles) : []
+        List {
+            if let link { linkRows(link) }
+            ForEach(rows) { r in
+                Button {
+                    onPick(r)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.file).foregroundStyle(Theme.Text.primary)
+                            if !r.summary.isEmpty {
+                                Text(r.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
-                            .disabled(busy)
+                        }
+                        Spacer(minLength: 0)
+                        if r == picked {
+                            Image(systemName: "checkmark").foregroundStyle(Theme.accent)
                         }
                     }
                 }
-            }
-            .navigationTitle("New Bot")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                .accessibilityAddTraits(r == picked ? .isSelected : [])
             }
         }
-        .presentationDetents([.large])
+        .overlay {
+            if link == nil, rows.isEmpty {
+                if files.roles.isEmpty, search.isEmpty {
+                    Text("Paste a GitHub link to import role files")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(32)
+                } else {
+                    ContentUnavailableView.search(text: search)
+                }
+            }
+        }
+        .searchable(
+            text: $search, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: files.repositories == nil ? Text("Search") : Text("Search, or paste a GitHub link…")
+        )
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+        .onChange(of: search) { failure = nil }
+        .onSubmit(of: .search) {
+            if let link { change(.bringIn, link) }
+        }
+        .navigationTitle("Role file")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func createCustom() {
-        guard let api = app.api else { return }
-        busy = true
-        error = nil
-        var body: [String: JSONValue] = [
-            "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
-            "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
-        ]
-        let s = slug.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !s.isEmpty { body["slug"] = .string(s) }
-        let a = avatar.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !a.isEmpty { body["avatar"] = .string(a) }
-        let c = color.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !c.isEmpty { body["color"] = .string(c) }
-        Task {
-            defer { busy = false }
-            do {
-                let made = try await api.createBot(.object(body))
-                await app.bots.refresh(api)
-                dismiss()
-                onCreated(made)
-            } catch {
-                self.error = error.localizedDescription
-            }
+    @ViewBuilder private func linkRows(_ link: String) -> some View {
+        let here = files.has(link)
+        Section {
+            linkRow(.bringIn, link, here ? "Update \(link)" : "Import \(link)", icon: here ? "arrow.clockwise" : "arrow.down.circle")
+            if here { linkRow(.remove, link, "Remove \(link)", icon: "trash") }
+        } footer: {
+            if let failure { Text(failure).foregroundStyle(Theme.Text.destructive) }
         }
     }
 
-    private func createFromTemplate(_ templateId: String) {
-        guard let api = app.api else { return }
-        busy = true
-        error = nil
+    private func linkRow(_ what: Change, _ link: String, _ title: LocalizedStringKey, icon: String) -> some View {
+        Button {
+            change(what, link)
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    if busy == what { ProgressView() } else { Image(systemName: icon).foregroundStyle(.secondary) }
+                }
+                .frame(width: 24)
+                Text(title).foregroundStyle(Theme.Text.primary).lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .disabled(busy != nil)
+    }
+
+    private func change(_ what: Change, _ link: String) {
+        guard busy == nil, let api = app.api else { return }
+        let asked = search
+        busy = what
+        failure = nil
         Task {
-            defer { busy = false }
+            defer { busy = nil }
             do {
-                let made = try await api.createBotFromTemplate(templateId)
-                await app.bots.refresh(api)
-                dismiss()
-                onCreated(made)
+                files = try await what == .remove ? api.removeBotRoles(link) : api.importBotRoles(asked)
+                if search == asked { search = "" }
             } catch {
-                self.error = error.localizedDescription
+                if search == asked { failure = BotRoleFiles.reason(error) }
             }
         }
     }

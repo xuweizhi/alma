@@ -232,7 +232,7 @@ internal fun AppModel.sideChat(parent: String, agent: SideAgent?, beside: Thread
         openThreadModel(id)?.let { return it }
         if (!id.startsWith(SIDE_DRAFT_PREFIX)) return sideChat(id, side)
     }
-    val side = SideChat(SideRecord(parent), agent)
+    val side = SideChat(SideRecord(parent, run = settings.sideChatCanRun && agent?.away != true), agent)
     return lazyDraftModel(SIDE_DRAFT_PREFIX + UUID.randomUUID().toString().uppercase(), L10n.tr("Side Chat")) { it.beginSide(side, beside, asks) }
 }
 
@@ -381,7 +381,7 @@ private fun SideChatPage(
     val sideChat = L10n.tr("Side Chat")
     Column(Modifier.fillMaxSize().background(Theme.Personal.page).testTag("sideChatPage")) {
         NavBar(
-            title = { NavTitle(if (model.isSideDraft || model.title.isEmpty()) sideChat else model.title) },
+            title = { NavTitle(if (model.isSideDraft || model.title.isEmpty()) sideChat else model.title, verbatim = true) },
             inSheet = true,
             leading = {
                 if (!model.isSideDraft || others.isNotEmpty()) Box(Modifier.testTag("sideChatMenu")) {
@@ -496,7 +496,8 @@ private fun SideChatReading(
         onDispose { if (hasThinking) TextPace.stopAwaiting(awaitId) }
     }
     val hasStoppedSteers = model.stoppedUnprocessedSteerCount > 0 && !model.isGenerating
-    val hasFooter = hasThinking || model.lastError != null || hasStoppedSteers
+    val cut = CutReply.of(messages, model.isGenerating, model.lastError, room = false)
+    val hasFooter = hasThinking || model.lastError != null || cut != null || hasStoppedSteers
 
     val gapPx = with(density) { Theme.Spacing.messageGap.toPx() }
     val eightPx = with(density) { 8.dp.toPx() }
@@ -701,7 +702,7 @@ private fun SideChatReading(
         }
         front.visibleThread = model
         lightbox.gallery = {
-            model.sideOwn(model.messages)
+            model.sideOwn(model.shown)
                 .flatMap { m -> messagePictures(m.parts.filter { it.kind == PartKind.File }) }
                 .flatMap { if (ImageCache.isMissing(it.url, app.api)) it.parts else listOf(it.url) }
                 .filter { it.isNotEmpty() }
@@ -758,7 +759,7 @@ private fun SideChatReading(
         // words have landed.
         if (!VoiceOut.isAwaitingReply(model.threadId)) return@OnChange
         delay(400)
-        if (!model.isGenerating) VoiceOut.turnEnded(model.threadId, model.sideOwn(model.messages), app.api?.let { MacVoice(it.backend) })
+        if (!model.isGenerating) VoiceOut.turnEnded(model.threadId, model.sideOwn(model.shown), app.api?.let { MacVoice(it.backend) })
     }
 
     // What was said here, in the main composer: the next message there
@@ -769,7 +770,7 @@ private fun SideChatReading(
             model.report(L10n.tr("The rest of this side chat couldn't be loaded."))
             return
         }
-        val said = SideChat.transcript(model.sideOwn(model.messages))
+        val said = SideChat.transcript(model.sideOwn(model.shown))
         if (said.text.isEmpty()) return
         val beside = ask.beside
         if (beside != null) {
@@ -899,6 +900,7 @@ private fun SideChatReading(
                                 delete = if (unsent) ({ model.discardUnsent() }) else null,
                             ) { app.scope.launch { model.retryLast() } }
                         }
+                        cut?.let { CutReplyRow(it, model, app) }
                         if (hasStoppedSteers) StoppedSteersRow(
                             count = model.stoppedUnprocessedSteerCount,
                             send = { app.scope.launch { model.regenerateFromEnd() } },
@@ -1031,7 +1033,7 @@ private fun SideChatHint(app: AppModel, model: ThreadModel, agent: SideAgent?, o
                 }
             }
         } else {
-            LoadingHint(app.status)
+            LoadingHint(app.status, app.trouble)
         }
         return
     }

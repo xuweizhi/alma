@@ -191,6 +191,9 @@ func (a *App) hdsSectionUnits(hostID string, shown, urgent []herdr.Conversation,
 
 func (a *App) hdsAttention(c *ui.Context, p *theme.Palette, sel hdsSel, project *herdr.Workspace, shown, urgent, snoozed []herdr.Conversation, activeTab string, now int64) {
 	s := &a.hds
+	if qq2006On() {
+		a.qq2006St().friends = len(shown) // the ones waiting are among them
+	}
 	hostID := ""
 	if sel.Host != nil {
 		hostID = sel.Host.ID
@@ -272,11 +275,17 @@ func (a *App) hdsTimeUnits(c *ui.Context, p *theme.Palette, sel hdsSel, key stri
 // hdsFoldSection is a section like Needs you: a header that folds a body,
 // coming and going by its height, and following a fold above it.
 func (a *App) hdsFoldSection(c *ui.Context, p *theme.Palette, key, label string, count int, blocked bool, folded *bool, pref string, body func()) {
+	a.hdsFoldSectionWithAction(c, p, key, label, count, blocked, folded, pref, nil, body)
+}
+
+// hdsFoldSectionWithAction is hdsFoldSection with an optional trailing action
+// widget rendered inside the header row right before the chevron.
+func (a *App) hdsFoldSectionWithAction(c *ui.Context, p *theme.Palette, key, label string, count int, blocked bool, folded *bool, pref string, action func(hov bool) bool, body func()) {
 	s := &a.hds
 	t := a.hdsGroupMotion()
 	t.Enter, t.Exit = &ui.Motion{Collapse: true}, &ui.Motion{}
-	ui.Column(c.Key("sec:"+key)).Shrink(0).Clip().Padding(w3Num(10, 7), 0, 0, 0).Margin(0, 0, 2, 0).Transition(t).Children(func() {
-		if a.hdsFoldHead(c, p, key, label, count, blocked, *folded) {
+	ui.Column(c.Key("sec:"+key)).Shrink(0).Clip().Padding(qq2006Num(w3Num(10, 7), 0), 0, 0, 0).Margin(0, 0, qq2006Num(2, 0), 0).Transition(t).Children(func() {
+		if a.hdsFoldHeadWithAction(c, p, key, label, count, blocked, *folded, action) {
 			*folded = !*folded
 			hdsPrefFlag(pref, *folded)
 		}
@@ -290,9 +299,16 @@ func (a *App) hdsFoldSection(c *ui.Context, p *theme.Palette, key, label string,
 // waits and what works always say how many), and a chevron. It reports a click. Modern looks draw it as Magpie's .nav-gl
 // (11px, 500, --muted), the chevron only while hovered or folded.
 func (a *App) hdsFoldHead(c *ui.Context, p *theme.Palette, key, label string, count int, blocked, folded bool) bool {
+	return a.hdsFoldHeadWithAction(c, p, key, label, count, blocked, folded, nil)
+}
+
+func (a *App) hdsFoldHeadWithAction(c *ui.Context, p *theme.Palette, key, label string, count int, blocked, folded bool, action func(hov bool) bool) bool {
 	retro := w3On()
 	h := ui.ButtonBase(c.Key(key+"-head")).FillWidth().Gap(6).Radius(6).Padding(w3Num(4, 3), 8).AlignItems(ui.Center).Label(label)
 	hov := h.Hovered()
+	if qq2006On() {
+		return a.qq2006Drawer(c, h, key, label, count, blocked, folded, hov, action)
+	}
 	fg := p.Foreground.Alpha(0.45)
 	if !retro {
 		fg = p.MutedForeground
@@ -303,6 +319,7 @@ func (a *App) hdsFoldHead(c *ui.Context, p *theme.Palette, key, label string, co
 		fg = p.Foreground.Alpha(0.7)
 	}
 	fg = fadeColor(h, fgKey{}, fg, 150*time.Millisecond)
+	actClicked := false
 	h.Children(func() {
 		if retro {
 			ui.Text(c, label).FontSize(11.5).FontWeight(600).LineHeight(17.0 / 11.5).TextColor(fg)
@@ -322,15 +339,12 @@ func (a *App) hdsFoldHead(c *ui.Context, p *theme.Palette, key, label string, co
 			})
 		}
 		ui.Box(c).Grow(1)
-		rot := float32(0)
-		if folded {
-			rot = -90
+		if action != nil && action(hov) {
+			actClicked = true
 		}
 		sz := w3Num(11, 12)
 		ic := ui.Icon(c.Key(key+"-chev"), hdsIChevronDown).Size(sz, sz).Shrink(0).TextColor(fg)
-		if rot = ic.AnimateWith(hdsChevronKey{}, rot, 200*time.Millisecond, twEaseOut); rot != 0 {
-			ic.Rotate(rot)
-		}
+		foldTurn(c, ic, !folded, -90, 0)
 		if !retro { // an action shows on hover only; folded, it says so
 			o := float32(0)
 			if hov || folded {
@@ -341,7 +355,7 @@ func (a *App) hdsFoldHead(c *ui.Context, p *theme.Palette, key, label string, co
 			}
 		}
 	})
-	return h.Clicked()
+	return h.Clicked() && !actClicked
 }
 
 // hdsWorkingRows are the agents at work, across spaces, newest first and

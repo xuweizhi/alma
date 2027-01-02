@@ -161,6 +161,11 @@ func TestBrowserLivePlaysSound(t *testing.T) {
 	if len(volume) != 1 || volume[0] != 0 || !l.State().Muted {
 		t.Fatalf("muted: volume %v", volume)
 	}
+	l.SetVolume(.5) // still muted
+	l.SetMuted(false)
+	if len(volume) != 3 || volume[1] != 0 || volume[2] != .25 || l.State().Volume != .5 {
+		t.Fatalf("half volume: %v, state %v", volume, l.State().Volume)
+	}
 	l.Close()
 	select {
 	case <-stopped:

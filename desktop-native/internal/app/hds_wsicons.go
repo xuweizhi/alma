@@ -9,6 +9,7 @@ package app
 // Reset icon goes back to the one found.
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"mime"
@@ -34,6 +35,7 @@ type hdsIconHost struct {
 	at      time.Time         // last asked
 	folders string            // the pane folders last asked about
 	busy    bool
+	fails   int  // asks in a row that got no answer
 	off     bool // the host's Alma doesn't have the route
 
 	looks map[string]hdsWsLook // by workspace id, for the list as of store and seq
@@ -48,10 +50,21 @@ type hdsIconHost struct {
 type hdsWsLook struct {
 	name, letter string
 	img          ui.ImageSource
+	tone         hdsLogoTone
 }
 
 // hdsIconEvery: a logo rarely changes; a new folder is asked about at once.
 const hdsIconEvery = 5 * time.Minute
+
+// every is how long the last ask stands: after one that failed (the
+// computer's Alma restarting, its tunnel changing route) two seconds, then
+// twice as long each time, up to a minute.
+func (h *hdsIconHost) every() time.Duration {
+	if h.fails == 0 {
+		return hdsIconEvery
+	}
+	return min(time.Second<<min(h.fails, 6), time.Minute)
+}
 
 // hdsIconFolders is the host's workspace and pane folders, as one string to compare.
 func hdsIconFolders(snap herdr.Snapshot) string {
@@ -84,14 +97,14 @@ func (a *App) hdsPollWsIcons(sel hdsSel) {
 	if h.busy || h.off {
 		return
 	}
-	fresh := time.Since(h.at) < hdsIconEvery
+	fresh := time.Since(h.at) < h.every()
 	if fresh && h.asked == sel.State.Seq && h.askedOf == sel.Store {
 		return // nothing opened since the folders were last looked at
 	}
 	h.asked, h.askedOf = sel.State.Seq, sel.Store
 	folders := hdsIconFolders(sel.State.Snapshot)
-	if fresh && !hdsPRNewFolder(h.folders, folders) {
-		return
+	if folders == "" || fresh && !hdsPRNewFolder(h.folders, folders) {
+		return // no list yet (herdr just back): the answer would name no logo
 	}
 	h.busy, h.at, h.folders = true, time.Now(), folders
 	be := sel.Store.Backend
@@ -101,13 +114,19 @@ func (a *App) hdsPollWsIcons(sel hdsSel) {
 		r, err := be.Get(ctx, "/api/herdr/workspace-icons")
 		a.update(func() {
 			h.busy = false
+			m, _ := r.JSON.(map[string]any)
+			raw, answered := m["icons"].(map[string]any)
 			switch {
-			case err != nil:
-			case r.Status == 404 || (r.OK && r.JSON == nil):
+			case err == nil && hdsNoRoute(r):
 				h.off = true // an older Alma
-			case r.OK:
-				m, _ := r.JSON.(map[string]any)
-				raw, _ := m["icons"].(map[string]any)
+			case err != nil || !r.OK || !answered:
+				// What was shown stays. Ask again soon, even if nothing else
+				// redraws the window.
+				h.fails++
+				h.at = time.Now()
+				time.AfterFunc(h.every()+100*time.Millisecond, func() { a.onUI(a.redrawAll) })
+			default:
+				h.fails = 0
 				next := map[string]string{}
 				for ws, v := range raw {
 					if u, ok := v.(string); ok && u != "" {
@@ -126,6 +145,18 @@ func (a *App) hdsPollWsIcons(sel hdsSel) {
 			}
 		})
 	}()
+}
+
+// hdsNoRoute reports whether r is an older Alma's answer to a route it
+// doesn't have: a 404, or its web app's page. The tunnel's own 404 (no way
+// to that computer just now) and an answer cut off on the way are neither.
+func hdsNoRoute(r herdr.Response) bool {
+	if r.Status == 404 {
+		m, _ := r.JSON.(map[string]any)
+		e, _ := m["error"].(map[string]any)
+		return e["code"] != "unknown_host"
+	}
+	return r.OK && r.JSON == nil && bytes.HasPrefix(bytes.TrimSpace(r.Raw), []byte("<"))
 }
 
 func (a *App) hdsIconHostOf(id string) *hdsIconHost {
@@ -147,6 +178,7 @@ func (a *App) hdsWsLookOf(sel hdsSel, id string) hdsWsLook {
 	if sel.Host == nil {
 		return hdsWsLook{}
 	}
+	sel = sel.whole() // the same looks, whoever asks
 	h := a.hdsIconHostOf(sel.Host.ID)
 	if h.looks == nil || h.store != sel.Store || h.seq != sel.State.Seq {
 		h.looks, h.store, h.seq = map[string]hdsWsLook{}, sel.Store, sel.State.Seq
@@ -155,6 +187,9 @@ func (a *App) hdsWsLookOf(sel hdsSel, id string) hdsWsLook {
 	if !ok {
 		if ws := sel.State.Snapshot.SpaceOf(id); ws != nil {
 			l = hdsWsLook{name: hdsWsTitle(sel.State.Snapshot, sel.Host, ws), letter: hdsWsLetter(ws.Label), img: a.hdsWsIcon(sel, ws.ID)}
+			if l.img != nil {
+				l.tone = hdsLogoToneOf(a.hdsWsIconURL(sel, ws.ID))
+			}
 		}
 		h.looks[id] = l
 	}
@@ -165,14 +200,18 @@ func (a *App) hdsWsLookOf(sel hdsSel, id string) hdsWsLook {
 // a quiet tile. op fades each part on its own: a layer for every row would
 // cost the list its cheap frames.
 func hdsWsMark(c *ui.Context, p *theme.Palette, l hdsWsLook, size float32, op float32) ui.Element {
-	return hdsWsMarkOn(c, l, size, op, mgCtlFg(p), p.Foreground)
+	return hdsWsMarkOn(c, p, l, size, op, mgCtlFg(p), p.Foreground)
 }
 
-func hdsWsMarkOn(c *ui.Context, l hdsWsLook, size, op float32, fg, tile ui.Color) ui.Element {
+func hdsWsMarkOn(c *ui.Context, p *theme.Palette, l hdsWsLook, size, op float32, fg, tile ui.Color) ui.Element {
 	b := ui.Box(c).Size(size, size).Shrink(0).Radius(size * .27).Justify(ui.Center).AlignItems(ui.Center)
 	if l.img != nil {
+		plate, on := l.tone.plate(p.Dark)
+		if on {
+			b.Background(plate.Alpha(op))
+		}
 		return b.Children(func() {
-			img := ui.Image(c, l.img).Size(size, size).Fit(ui.Contain).Radius(size * .23)
+			img := hdsLogoImage(c, l, size, size*.23, on)
 			if op < 1 {
 				img.Opacity(op)
 			}
@@ -216,18 +255,27 @@ func hdsRowSpaceMark(c *ui.Context, p *theme.Palette, l hdsWsLook, bright bool, 
 	if on != (ui.Color{}) {
 		fg, tile = on, on
 	}
-	hdsWsMarkOn(c, l, hdsRowMarkW, op, fg, tile).Margin(top, -over, 0, -over)
+	hdsWsMarkOn(c, p, l, hdsRowMarkW, op, fg, tile).Margin(top, -over, 0, -over)
 }
 
 // hdsWsIcon is a space's logo, nil for none: its own workspace's, else one
 // folded into it (same name, another id).
 func (a *App) hdsWsIcon(sel hdsSel, id string) ui.ImageSource {
-	if sel.Host == nil || id == "" {
+	u := a.hdsWsIconURL(sel, id)
+	if u == "" {
 		return nil
+	}
+	img, _ := pjDataImage(u) // pj_identity.go: decoded once per URL
+	return img
+}
+
+func (a *App) hdsWsIconURL(sel hdsSel, id string) string {
+	if sel.Host == nil || id == "" {
+		return ""
 	}
 	h := a.hds.wsIcons[sel.Host.ID]
 	if h == nil || len(h.byWs) == 0 {
-		return nil
+		return ""
 	}
 	u := h.byWs[id]
 	if u == "" {
@@ -238,11 +286,7 @@ func (a *App) hdsWsIcon(sel hdsSel, id string) ui.ImageSource {
 			}
 		}
 	}
-	if u == "" {
-		return nil
-	}
-	img, _ := pjDataImage(u) // pj_identity.go: decoded once per URL
-	return img
+	return u
 }
 
 // hdsWsIconExts are the pictures Change icon… offers: what the host's Alma

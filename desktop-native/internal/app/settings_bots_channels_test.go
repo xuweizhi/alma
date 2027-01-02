@@ -48,7 +48,10 @@ func TestBotsChannelBindings(t *testing.T) {
 		return false
 	})
 	sh.a.botsRefresh()
-	sh.frames(40)
+	st := pageState[botsSettingsState](&sh.a.sw, "bots")
+	st.selectedBotID, st.tab = "mira", "chats"
+	sh.until(t, "the bot's page", func() bool { return st.loadedBotID == "mira" && !st.soulLoading && !sh.a.bots.loading })
+	sh.frames(20)
 
 	menu := func(button string) []string {
 		t.Helper()

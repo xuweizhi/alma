@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
+	"github.com/yetone/alma/desktop-native/internal/lazyre"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
@@ -396,26 +397,63 @@ func (a *App) ctComposerBar(c *ui.Context, p *theme.Palette, key string, rt *n3a
 		ts = a.states[key]
 	}
 	cites := rt.allCites()
-	for i, ct := range cites {
-		idx, item := i, ct
-		rowKey := "ct-cite-item"
-		cardKey := "ct-cite-pending"
-		if idx > 0 {
-			rowKey += "-" + strconv.Itoa(idx)
-			cardKey += "-" + strconv.Itoa(idx)
-		}
-		ui.Column(c.Key(rowKey)).FillWidth().Children(func() {
-			ctPendingBar(c, p, func() {
-				a.ctCard(c, p, ts, cardKey, item, p.Foreground)
-				if len(cites) > 1 {
-					a.ctNoteInput(c, p, key, idx, item, len(cites))
-				}
-			}, func() {
-				a.n3aDropCite(key, idx)
-				s.focus[key] = true
+	ctPendingList(c, "ct-cite-list", len(cites), func(added func(int, ui.Element)) {
+		for i, ct := range cites {
+			idx, item := i, ct
+			rowKey := "ct-cite-item"
+			cardKey := "ct-cite-pending"
+			if idx > 0 {
+				rowKey += "-" + strconv.Itoa(idx)
+				cardKey += "-" + strconv.Itoa(idx)
+			}
+			row := ui.Column(c.Key(rowKey)).FillWidth().Shrink(0)
+			added(idx, row)
+			row.Children(func() {
+				ctPendingBar(c, p, func() {
+					a.ctCard(c, p, ts, cardKey, item, p.Foreground)
+					if len(cites) > 1 {
+						a.ctNoteInput(c, p, key, idx, item, len(cites))
+					}
+				}, func() {
+					a.n3aDropCite(key, idx)
+					s.focus[key] = true
+				})
 			})
-		})
+		}
+	})
+}
+
+// ctListMax is what the quotes waiting over a composer's text take at most:
+// two with their reply boxes and the top of the third.
+const ctListMax = 196
+
+type ctListKey struct{}
+
+type ctListSt struct {
+	n     int
+	until time.Time // the quote added last is kept in view till then, as it unfolds
+}
+
+// ctPendingList holds the n quotes waiting over a composer's text. More of
+// them than fit in ctListMax scroll: seven used to push the chat they were
+// quoted from out of the window (alma-releases#1121). rows builds them, and
+// gives each to added: the one added last comes into view.
+func ctPendingList(c *ui.Context, key string, n int, rows func(added func(i int, row ui.Element))) {
+	_, wh := c.Size()
+	list := ui.Scroll(c.Key(key)).FillWidth().MaxHeight(min(ctListMax, max(wh*.3, 92)))
+	st := ui.Local(list, ctListKey{}, func() ctListSt { return ctListSt{n: n} })
+	now := c.Now()
+	if n > st.n {
+		st.until = now.Add(300 * time.Millisecond)
 	}
+	st.n = n
+	list.Children(func() {
+		rows(func(i int, row ui.Element) {
+			if i == n-1 && now.Before(st.until) {
+				row.ScrollIntoView()
+			}
+		})
+	})
 }
 
 // ctNoteFocus is the note input of a composer to take the caret next, by
@@ -439,6 +477,7 @@ func (a *App) ctNoteInput(c *ui.Context, p *theme.Palette, key string, idx int, 
 		if want, ok := m[key]; ok && want == idx {
 			delete(m, key)
 			in.Focus()
+			in.ScrollIntoView()
 		}
 	}
 	if in.Submitted() {
@@ -548,12 +587,16 @@ func ctMarkBg(p *theme.Palette, k float32) ui.Color {
 	return p.Primary.Alpha(.22 * k)
 }
 
+// ctItemMark is a list item's marker, which a passage over several items
+// keeps and their paragraphs don't have.
+var ctItemMark = lazyre.New(`^(?:\x{2022}|\d{1,9}[.)]) +`)
+
 // ctMarkLines are the passage's lines, as the paragraphs it spans read.
 func ctMarkLines(ct *msgCite) []string {
 	var out []string
 	for _, l := range strings.Split(ct.Text, "\n") {
 		if l = strings.TrimSpace(ctFlat(l)); l != "" && l != "…" {
-			l = strings.TrimSpace(strings.TrimPrefix(l, "\u2022 "))
+			l = strings.TrimSpace(ctItemMark.ReplaceAllString(l, ""))
 			if l != "" && l != "…" {
 				out = append(out, strings.TrimSuffix(l, "…"))
 			}

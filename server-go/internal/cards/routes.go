@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -40,6 +41,11 @@ type Service struct {
 	// VerifyHerdrSent checks that (pane, path) was sent by the pane's agent and
 	// returns its canonical local file path.
 	VerifyHerdrSent func(ctx context.Context, pane, rawPath string) (string, error)
+	// HerdrSentFar is VerifyHerdrSent for a pane whose agent, and so its
+	// files, are on another of hc's machines: the page's path there, and what
+	// answers with a file of that machine. serve is nil for a pane of this
+	// computer.
+	HerdrSentFar func(ctx context.Context, pane, rawPath string) (page string, serve func(w http.ResponseWriter, r *http.Request, file string), err error)
 	// Broadcast emits card_share_updated on /ws/threads so all connected clients
 	// (Desktop, Web, iOS, Android) reflect share/unshare state immediately.
 	Broadcast  func(ctx context.Context, typ string, data any) error
@@ -532,6 +538,31 @@ func rewriteHerdrAssetRefs(rawHTML, pane, verifiedHTMLPath string) string {
 	return out
 }
 
+// farAsset is the file ref names on the machine page is on, when a page there
+// may show it: what routeHerdrAsset asks of a file here, by the path alone,
+// since links there can't be followed from here.
+func farAsset(page, ref string) (string, bool) {
+	if !path.IsAbs(ref) || strings.ContainsRune(ref, 0) {
+		return "", false
+	}
+	file := path.Clean(ref)
+	if _, ok := allowedAssetMIME[strings.ToLower(path.Ext(file))]; !ok || isBlockedSensitivePath(file) {
+		return "", false
+	}
+	for _, dir := range strings.Split(strings.ToLower(path.Dir(file)), "/") {
+		switch dir {
+		case ".ssh", ".aws", ".gnupg", ".kube", "keychains", "selfies":
+			return "", false
+		}
+	}
+	for _, dir := range []string{path.Dir(page), "/tmp", "/private/tmp"} {
+		if strings.HasPrefix(file, strings.TrimSuffix(dir, "/")+"/") {
+			return file, true
+		}
+	}
+	return "", false
+}
+
 func (s *Service) routeHerdrAsset(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	q := r.URL.Query()
 	pane := strings.TrimSpace(q.Get("pane"))
@@ -544,6 +575,27 @@ func (s *Service) routeHerdrAsset(w http.ResponseWriter, r *http.Request, _ []by
 	if s.VerifyHerdrSent == nil {
 		httpx.Error(w, r, http.StatusNotFound, "herdr not available")
 		return nil
+	}
+	if s.HerdrSentFar != nil {
+		page, serve, err := s.HerdrSentFar(r.Context(), pane, htmlPath)
+		if err != nil {
+			httpx.Error(w, r, http.StatusNotFound, err.Error())
+			return nil
+		}
+		if serve != nil {
+			file, ok := farAsset(page, ref)
+			if !ok {
+				httpx.Error(w, r, http.StatusForbidden, "asset outside allowed directory")
+				return nil
+			}
+			h := w.Header()
+			h.Set("X-Content-Type-Options", "nosniff")
+			if strings.EqualFold(path.Ext(file), ".svg") {
+				h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+			}
+			serve(w, r, file)
+			return nil
+		}
 	}
 	verifiedHTML, err := s.VerifyHerdrSent(r.Context(), pane, htmlPath)
 	if err != nil {

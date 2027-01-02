@@ -1,13 +1,13 @@
 package app
 
 // EditToolDiff (edit-tool-diff.tsx) and ToolInput's Edit/Write branches:
-// a line diff numbered from the tool's start_line (unchanged lines by
-// their old number, as jsdiff's walk gives them), highlighted as shiki's
-// one-light / one-dark-pro colour the file's language, at most 20 rows
-// (360px) tall and scrolling, following its end as a streamed edit
-// grows unless the user scrolled up from it. ui.showEditDiffPreview off
-// swaps it for the "+N −M lines — diff preview disabled in Settings"
-// summary.
+// a diff of what the calls did to a file (df_hunks.go), by the file's line
+// numbers, the words changed within a line marked (df_words.go),
+// highlighted as shiki's one-light / one-dark-pro colour the file's
+// language, at most 20 rows (360px) tall and scrolling, following its end
+// as a streamed edit grows unless the user scrolled up from it.
+// ui.showEditDiffPreview off swaps it for the "+N −M lines — diff preview
+// disabled in Settings" summary.
 
 import (
 	"encoding/json"
@@ -17,12 +17,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/yetone/alma/desktop-native/internal/api"
+	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
@@ -31,6 +33,7 @@ const (
 	w6DiffMaxRows  = 20 // DEFAULT_MAX_VISIBLE_LINES
 	w6DiffThrottle = 300 * time.Millisecond
 	w6DiffGutter   = 45.5 // min-w-[3.5rem]
+	w6DiffPad      = 6.5  // between the numbers and the text
 	// w6DiffWrapMax bounds the rows a wrapped diff builds every frame: a
 	// longer one lays out unwrapped and virtualized (the reference wraps
 	// any length; its DOM keeps the rows, this view rebuilds them).
@@ -51,19 +54,29 @@ var w6DiffExt = map[string]string{
 }
 
 type w6DiffLine struct {
-	op   byte // ' ', '-', '+'
-	num  int
+	op   byte // ' ', '-', '+', or '@' where lines are left out
+	num  int  // in the file before the change for '-', after it else; 0 not known
 	text string
+	mark []diffMark // the words that changed (df_words.go)
+}
+
+// w6DiffOpts is how a diff is shown.
+type w6DiffOpts struct {
+	path string // picks the language, and is named above the diff unless bare
+	bare bool
+	done bool // the change is finished: the diff starts at its top, folded and marked
+	rows int  // how many rows it is tall at most, w6DiffMaxRows when 0
 }
 
 // w6DiffState is one diff view: the diff of the strings it was given,
 // their highlight, and where the view is scrolled.
 type w6DiffState struct {
-	old, new string
-	start    int
-	lines    []w6DiffLine
-	code     string // the lines' text, joined
-	maxCols  int
+	src     []hdcChange
+	done    bool
+	lines   []w6DiffLine
+	code    string // the lines' text, joined
+	maxCols int
+	marked  map[int]w6DiffMarked // the lines with marks, as last drawn
 
 	langKey string
 	lang    *editor.Language
@@ -78,12 +91,19 @@ type w6DiffState struct {
 	scroll   ui.ScrollState
 	seenY    float32
 	seenN    int
-	scrolled bool // userHasScrolledRef: away from the end
+	scrolled bool // userHasScrolledRef: away from the end, or not following it
 
 	// drawn is the frame (its time) that last drew the view, and bytes
 	// what its lines and highlight hold (w6DiffSize).
 	drawn time.Time
 	bytes int
+}
+
+// w6DiffMarked is a line's colours with its marks, made of base.
+type w6DiffMarked struct {
+	base *ui.Span
+	dark bool
+	out  []ui.Span
 }
 
 var w6Diffs = map[string]*w6DiffState{}
@@ -136,7 +156,7 @@ func w6DiffTrim(now time.Time, budget int) {
 		if w6DiffBytes <= budget*3/4 {
 			return
 		}
-		st.old, st.new, st.code, st.lines, st.maxCols = "", "", "", nil, 0
+		st.src, st.code, st.lines, st.marked, st.maxCols = nil, "", nil, nil, 0
 		st.hlCode, st.hlText, st.hl, st.hlBy = "", nil, nil, nil
 		w6DiffResize(st)
 	}
@@ -148,45 +168,79 @@ func (a *App) w6DiffSetting() bool {
 	return v == nil || truthy(v)
 }
 
-// w6EditStrings is an Edit or Write call's file, old and new text and
-// start line; ok is false for another tool or a malformed input.
-func w6EditStrings(pt *api.Part, name string) (path, old, new string, start int, ok bool) {
+// w6EditChange is what an Edit or Write call changes, with its place in the
+// file once the call has answered; ok is false for another tool or a
+// malformed input.
+func w6EditChange(pt *api.Part, name string) (path string, ch hdcChange, ok bool) {
 	in := msgInput(pt)
 	path = msgStr(in["file_path"])
-	start = 1
 	if name == "Write" {
 		c, isStr := in["content"].(string)
-		return path, "", c, start, isStr
+		return path, hdcChange{new: c, at: diffAt{whole: true}}, isStr
 	}
 	o, ok1 := in["old_string"].(string)
 	n, ok2 := in["new_string"].(string)
-	var out struct {
-		FilePath     *string  `json:"file_path"`
-		Replacements *float64 `json:"replacements"`
-		StartLine    *float64 `json:"start_line"`
+	at := w6EditAt(pt.Output)
+	if !ok1 && !ok2 && at.patch != "" { // the hashline Edit: its answer alone tells
+		return msgStr(in["path"]), hdcChange{at: at}, true
 	}
-	if len(pt.Output) > 0 && json.Unmarshal(pt.Output, &out) == nil && out.FilePath != nil && out.Replacements != nil && out.StartLine != nil {
-		start = int(*out.StartLine)
+	return path, hdcChange{old: o, new: n, at: at}, ok1 && ok2
+}
+
+// w6EditAt is where an Edit's answer says it landed.
+func w6EditAt(out json.RawMessage) diffAt {
+	if len(out) == 0 || out[0] != '{' {
+		return diffAt{}
 	}
-	return path, o, n, start, ok1 && ok2
+	return ltDecodeOnce(out, "editat", func() diffAt {
+		var r struct {
+			FilePath     *string  `json:"file_path"`
+			Replacements *float64 `json:"replacements"`
+			StartLine    float64  `json:"start_line"`
+			Changed      *bool    `json:"changed"`
+			Diff         string   `json:"diff"`
+			Preview      string   `json:"preview"`
+			Result       string   `json:"result"` // the hashline Edit's
+		}
+		if json.Unmarshal(out, &r) != nil {
+			return diffAt{}
+		}
+		if r.Changed != nil && !*r.Changed {
+			return diffAt{missed: true}
+		}
+		if _, d, ok := strings.Cut(r.Result, "LINE#ID tags:\n"); ok && r.FilePath == nil {
+			if _, _, ok := diffPatch(hdcChange{at: diffAt{patch: d}}); ok {
+				return diffAt{patch: d}
+			}
+			return diffAt{}
+		}
+		if r.FilePath == nil || r.Replacements == nil {
+			return diffAt{}
+		}
+		at := diffAt{line: max(0, int(r.StartLine)), patch: r.Diff}
+		if r.Diff == "" {
+			at.near = r.Preview
+		}
+		return at
+	})
 }
 
 // w6DiffBare is msgDiffBare's view (the rail's bareDiff): the summary
-// when the preview is off, else the diff without a path bar in py-1.
+// when the preview is off, else the diff without a path bar.
 func (a *App) w6DiffBare(c *ui.Context, p *theme.Palette, pt *api.Part, name string) bool {
-	path, old, nw, start, ok := w6EditStrings(pt, name)
+	path, ch, ok := w6EditChange(pt, name)
 	if !ok {
 		in := msgInput(pt)
-		old, nw = msgStr(in["old_string"]), msgStr(in["new_string"])
+		ch.old, ch.new = msgStr(in["old_string"]), msgStr(in["new_string"])
 		if name == "Write" {
-			old, nw = "", msgStr(in["content"])
+			ch.old, ch.new = "", msgStr(in["content"])
 		}
 	} else if !a.w6DiffSetting() {
-		w6DiffSummary(c, p, name, path, old, nw)
+		w6DiffSummary(c, p, name, path, ch)
 		return true
 	}
-	ui.Column(c).Padding(3.25, 0).Children(func() {
-		a.w6Diff(c, p, pt.ToolCallID+"|bare", old, nw, "", start)
+	ui.Column(c).Children(func() {
+		a.w6DiffChanges(c, p, pt.ToolCallID+"|bare", []hdcChange{ch}, w6DiffOpts{path: path, done: len(pt.Output) > 0})
 	})
 	return true
 }
@@ -194,69 +248,91 @@ func (a *App) w6DiffBare(c *ui.Context, p *theme.Palette, pt *api.Part, name str
 // w6EditBlock is the Edit/Write body outside the rail: the heading over
 // the diff with its path bar, or the summary.
 func (a *App) w6EditBlock(c *ui.Context, p *theme.Palette, pt *api.Part, name string) bool {
-	path, old, nw, start, ok := w6EditStrings(pt, name)
+	path, ch, ok := w6EditChange(pt, name)
 	if !ok {
 		return false
 	}
 	if !a.w6DiffSetting() {
-		w6DiffSummary(c, p, name, path, old, nw)
+		w6DiffSummary(c, p, name, path, ch)
 		return true
 	}
 	key, fb := "toolBlock.changes", "Changes"
 	if name == "Write" {
 		key, fb = "toolBlock.content", "Content"
 	}
-	ui.Column(c).Padding(13).Gap(6.5).Children(func() {
+	msgToolSection(c).Children(func() {
 		a.msgSectionTitle(c, p, key, fb)
-		a.w6Diff(c, p, pt.ToolCallID+"|block", old, nw, path, start)
+		a.w6DiffChanges(c, p, pt.ToolCallID+"|block", []hdcChange{ch}, w6DiffOpts{path: path, done: len(pt.Output) > 0})
 	})
 	return true
 }
 
 // w6ACPDiff is one ACP diff entry's EditToolDiff, with its path bar.
 func (a *App) w6ACPDiff(c *ui.Context, p *theme.Palette, callID string, i int, path, old, nw string) {
-	a.w6Diff(c, p, fmt.Sprintf("%s|acp%d", callID, i), old, nw, path, 1)
+	a.w6DiffChanges(c, p, fmt.Sprintf("%s|acp%d", callID, i), []hdcChange{w6ACPChange(old, nw)}, w6DiffOpts{path: path, done: true})
+}
+
+// w6ACPChange is an ACP diff entry: a file made when it has no old text,
+// else a change whose place the agent doesn't tell.
+func w6ACPChange(old, nw string) hdcChange {
+	return hdcChange{old: old, new: nw, at: diffAt{whole: old == ""}}
 }
 
 // w6DiffSummary is ToolInput's "diff preview disabled" summary. Its
 // heading is the literal 'Changes' / 'Content', as the reference's.
-func w6DiffSummary(c *ui.Context, p *theme.Palette, name, path, old, nw string) {
+func w6DiffSummary(c *ui.Context, p *theme.Palette, name, path string, ch hdcChange) {
 	count := func(s string) int {
 		if s == "" {
 			return 0
 		}
 		return strings.Count(s, "\n") + 1
 	}
-	added, removed := count(nw), count(old)
+	added, removed := count(ch.new), count(ch.old)
+	if n, ok := diffCounts([]hdcChange{ch}); ok && !ch.at.whole {
+		added, removed = n.add, n.del
+	}
 	head := "Changes"
 	if name == "Write" {
 		head = "Content"
 	}
-	ui.Column(c).Padding(13).Gap(6.5).Clip().Children(func() {
+	msgToolSection(c).Clip().Children(func() {
 		mgLabelText(c, p, head).Unselectable()
-		ui.Column(c).Radius(radiusMd).Border(1, p.Border.Alpha(.6)).Background(p.Muted.Alpha(.4)).Padding(9.75).Children(func() {
+		msgToolBox(c, p).Padding(chatBoxY, chatBoxX).Children(func() {
 			ui.Text(c, path).Font(theme.FontMono).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground).
 				TextAlign(ui.Start).MaxLines(1).Ellipsis("…").Selectable()
 			spans := []ui.Span{{Text: "+" + strconv.Itoa(added), Color: msgEmerald(p)}}
 			if removed > 0 {
 				spans = append(spans, ui.Span{Text: " "}, ui.Span{Text: "−" + strconv.Itoa(removed), Color: msgRed(p)})
 			}
-			spans = append(spans, ui.Span{Text: " lines — diff preview disabled in Settings", Color: p.MutedForeground})
+			spans = append(spans, ui.Span{Text: " " + i18n.T("chat.diffPreviewOff", "lines — diff preview disabled in Settings"), Color: p.MutedForeground})
 			ui.RichText(c, spans...).FontSize(textXs).LineHeight(lhXs).Margin(3.25, 0, 0, 0)
 		})
 	})
 }
 
-// w6DiffLines is EditToolDiff's line walk over a line diff: removals
-// before additions in each change, both counters from start, an
-// unchanged line numbered by the old file.
+// w6DiffLines is the diff of two texts that start at line start, and how
+// many columns its longest line takes.
 func w6DiffLines(old, nw string, start int) ([]w6DiffLine, int) {
-	raw := msgLineDiff(strings.TrimSuffix(old, "\n"), strings.TrimSuffix(nw, "\n"))
+	out := w6DiffWalk(artDiffSplit(old), artDiffSplit(nw), start, start)
+	return out, w6DiffCols(out)
+}
+
+func w6DiffCols(lines []w6DiffLine) int {
+	n := 0
+	for _, l := range lines {
+		n = max(n, utf8.RuneCountInString(artExpandTabs(l.text)))
+	}
+	return n
+}
+
+// w6DiffWalk is EditToolDiff's line walk over a line diff: removals before
+// additions in each change, o and n the first line's old and new number.
+func w6DiffWalk(old, nw []string, o, n int) []w6DiffLine {
+	raw := msgLineDiffOf(old, nw)
 	out := make([]w6DiffLine, 0, len(raw))
-	o, n, maxCols := start, start, 0
 	for i := 0; i < len(raw); {
 		if raw[i].op == ' ' {
-			out = append(out, w6DiffLine{' ', o, raw[i].text})
+			out = append(out, w6DiffLine{op: ' ', num: n, text: raw[i].text})
 			o++
 			n++
 			i++
@@ -268,22 +344,19 @@ func w6DiffLines(old, nw string, start int) ([]w6DiffLine, int) {
 		}
 		for k := i; k < j; k++ {
 			if raw[k].op == '-' {
-				out = append(out, w6DiffLine{'-', o, raw[k].text})
+				out = append(out, w6DiffLine{op: '-', num: o, text: raw[k].text})
 				o++
 			}
 		}
 		for k := i; k < j; k++ {
 			if raw[k].op == '+' {
-				out = append(out, w6DiffLine{'+', n, raw[k].text})
+				out = append(out, w6DiffLine{op: '+', num: n, text: raw[k].text})
 				n++
 			}
 		}
 		i = j
 	}
-	for _, l := range out {
-		maxCols = max(maxCols, len([]rune(artExpandTabs(l.text))))
-	}
-	return out, maxCols
+	return out
 }
 
 // w6DiffLang is getLanguageFromPath as the lexers know it, with whether
@@ -330,29 +403,31 @@ func w6DiffAdvance() float32 {
 	return w6DiffMonoW
 }
 
-// w6Diff is EditToolDiff: key names its state (a tool call's view).
-func (a *App) w6Diff(c *ui.Context, p *theme.Palette, key, old, nw, path string, start int) {
-	a.w6DiffView(c, p, key, old, nw, path, start, false)
-}
-
-// w6DiffView is w6Diff; settled is a finished change in a list that
-// names the file already (hdc_changed.go): no path bar (the path still
-// picks the language), and it starts at its top, not following its end.
-func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path string, start int, settled bool) {
+// w6DiffChanges is EditToolDiff: the changes made to a file, in the order
+// they were made, as one diff. key names its state (a tool call's view).
+func (a *App) w6DiffChanges(c *ui.Context, p *theme.Palette, key string, changes []hdcChange, o w6DiffOpts) {
 	st := w6Diffs[key]
 	if st == nil {
 		if len(w6Diffs) > 512 {
 			clear(w6Diffs)
 			w6DiffBytes = 0
 		}
-		st = &w6DiffState{seenN: -1}
+		// One that streams follows its end; a finished one is read from
+		// its top.
+		st = &w6DiffState{seenN: -1, scrolled: o.done}
 		w6Diffs[key] = st
 	}
 	st.drawn = c.Now()
 	defer w6DiffTrim(st.drawn, w6DiffBudget)
-	if st.lines == nil || st.old != old || st.new != nw || st.start != start {
-		st.old, st.new, st.start = old, nw, start
-		st.lines, st.maxCols = w6DiffLines(old, nw, start)
+	if st.lines == nil || st.done != o.done || !slices.Equal(st.src, changes) {
+		st.src, st.done, st.marked = slices.Clone(changes), o.done, nil
+		if st.lines = diffRowsOf(changes, o.done); st.lines == nil {
+			st.lines = []w6DiffLine{}
+		}
+		if o.done { // while it streams the marks would jump about
+			diffMarkWords(st.lines)
+		}
+		st.maxCols = w6DiffCols(st.lines)
 		var b strings.Builder
 		for i, l := range st.lines {
 			if i > 0 {
@@ -363,6 +438,8 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 		st.code = b.String()
 		w6DiffResize(st)
 	}
+	path, settled := o.path, o.bare
+	maxRows := max(o.rows, w6DiffMaxRows)
 	langKey, lang, wrap := w6DiffLang(path)
 	a.w6DiffHighlight(c, p, st, langKey, lang)
 	n := len(st.lines)
@@ -372,18 +449,21 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 	if st.scroll.Y != st.seenY {
 		st.scrolled = st.scroll.MaxY-st.scroll.Y >= 20
 	}
-	if n != st.seenN && n > 0 && !st.scrolled && !settled {
+	if n != st.seenN && n > 0 && !st.scrolled {
 		st.scroll.Y = math.MaxFloat32
 	}
 	st.seenN = n
 
 	red, green := ui.Hex("#b17d78").Alpha(.1), ui.Hex("#87ae8d").Alpha(.1)
 	adv := w6DiffAdvance()
-	digits := 1
+	last := 0
 	for _, l := range st.lines {
-		digits = max(digits, len(strconv.Itoa(l.num)))
+		last = max(last, l.num)
 	}
-	gutter := max(float32(w6DiffGutter), float32(digits+1)*adv+3.25+6.5)
+	gutter := max(float32(w6DiffGutter), float32(len(strconv.Itoa(last))+2)*adv+3.25+6.5)
+	if last == 0 && o.done { // no numbers, and none to come
+		gutter = 6.5 + adv + 6.5
+	}
 	mono := func(e ui.Element) ui.Element {
 		return e.Font(theme.FontMono).FontSize(textXs).LineHeight(w6DiffLH)
 	}
@@ -393,14 +473,42 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 			return red, red.Over(p.Muted), msgRed(p)
 		case '+':
 			return green, green.Over(p.Muted), msgGreen(p)
+		case '@':
+			return p.Muted.Alpha(.5), p.Muted, p.MutedForeground
 		}
 		return p.Muted.Alpha(0), p.Muted, p.MutedForeground
 	}
 	number := func(lc *ui.Context, l w6DiffLine, fg ui.Color) ui.Element {
-		return mono(ui.RichText(lc, ui.Span{Text: strconv.Itoa(l.num), Color: fg}, ui.Span{Text: " " + string(l.op), Color: fg})).
+		t := string(l.op)
+		switch {
+		case l.op == '@':
+			t = "⋯"
+		case l.num > 0:
+			t = strconv.Itoa(l.num) + " " + t
+		}
+		return mono(ui.RichText(lc, ui.Span{Text: t, Color: fg})).
 			NoWrap().TextAlign(ui.End).Width(gutter).Padding(0, 6.5, 0, 0).Unselectable()
 	}
-	spans := func(i int) []ui.Span { return w6DiffSpans(st, i, p.Foreground) }
+	spans := func(i int) []ui.Span {
+		base := w6DiffSpans(st, i, p.Foreground)
+		l := &st.lines[i]
+		if len(l.mark) == 0 || len(base) == 0 {
+			return base
+		}
+		m, ok := st.marked[i]
+		if !ok || m.base != &base[0] || m.dark != p.Dark {
+			bg := ui.Hex("#b17d78").Alpha(.28)
+			if l.op == '+' {
+				bg = ui.Hex("#87ae8d").Alpha(.3)
+			}
+			m = w6DiffMarked{base: &base[0], dark: p.Dark, out: diffMarkSpans(base, l.mark, bg)}
+			if st.marked == nil {
+				st.marked = map[int]w6DiffMarked{}
+			}
+			st.marked[i] = m
+		}
+		return m.out
+	}
 
 	ui.Column(c.Key("w6-diff-"+key)).Radius(radiusMd).Border(1, p.Border.Alpha(.6)).Background(p.Muted.Alpha(.4)).Clip().Children(func() {
 		if path != "" && !settled {
@@ -412,16 +520,16 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 			return
 		}
 		if wrap && n > w6DiffWrapMax { // x1_diffwrap.go: wrapped, virtualized
-			x1DiffWrapped(c, st, gutter, look, number, spans, mono)
+			x1DiffWrapped(c, st, maxRows, gutter, look, number, spans, mono)
 			st.seenY = st.scroll.Y
 			return
 		}
 		if wrap {
-			ui.Scroll(c.Key("w6-diff-sc")).MaxHeight(w6DiffMaxRows * w6DiffRow).TrackScroll(&st.scroll).Children(func() {
+			ui.Scroll(c.Key("w6-diff-sc")).MaxHeight(float32(maxRows) * w6DiffRow).TrackScroll(&st.scroll).Children(func() {
 				for i, l := range st.lines {
 					lc := c.Key(i)
 					bg, gut, fg := look(l)
-					ui.Row(lc).FillWidth().AlignItems(ui.Stretch).Background(bg).Children(func() {
+					ui.Row(lc).FillWidth().Gap(w6DiffPad).AlignItems(ui.Stretch).Background(bg).Children(func() {
 						number(lc, l, fg).Shrink(0).Background(gut)
 						mono(ui.RichText(lc, spans(i)...)).Grow(1).Shrink(1).MinWidth(0).Selectable()
 					})
@@ -430,19 +538,19 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 			st.seenY = st.scroll.Y
 			return
 		}
-		sc := ui.ScrollBoth(c.Key("w6-diff-sc")).Height(float32(min(n, w6DiffMaxRows)) * w6DiffRow).FillWidth().TrackScroll(&st.scroll)
+		sc := ui.ScrollBoth(c.Key("w6-diff-sc")).Height(float32(min(n, maxRows)) * w6DiffRow).FillWidth().TrackScroll(&st.scroll)
 		vp := sc.Bounds()
 		viewH := vp.H
 		if viewH <= 0 {
-			viewH = w6DiffMaxRows * w6DiffRow
+			viewH = float32(maxRows) * w6DiffRow
 		}
 		y := min(st.scroll.Y, float32(n)*w6DiffRow)
 		first := max(0, int(y/w6DiffRow)-5)
-		last := min(n, int((y+viewH)/w6DiffRow)+6)
-		bodyW := max(gutter+float32(st.maxCols)*adv+8.125, vp.W)
+		end := min(n, int((y+viewH)/w6DiffRow)+6)
+		bodyW := max(gutter+w6DiffPad+float32(st.maxCols)*adv+8.125, vp.W)
 		sc.Children(func() {
 			ui.Box(c.Key("w6-diff-body")).Width(bodyW).Height(float32(n) * w6DiffRow).Selectable().Children(func() {
-				for i := first; i < last; i++ {
+				for i := first; i < end; i++ {
 					l := st.lines[i]
 					lc := c.Key(i)
 					top := float32(i) * w6DiffRow
@@ -450,7 +558,7 @@ func (a *App) w6DiffView(c *ui.Context, p *theme.Palette, key, old, nw, path str
 					if l.op != ' ' {
 						ui.Box(lc).Absolute().Left(0).Top(top).Width(bodyW).Height(w6DiffRow).Background(bg).PassThrough()
 					}
-					mono(ui.RichText(lc, spans(i)...)).NoWrap().Absolute().Top(top).Left(gutter)
+					mono(ui.RichText(lc, spans(i)...)).NoWrap().Absolute().Top(top).Left(gutter + w6DiffPad)
 					// sticky left-0: the number rides the horizontal scroll.
 					number(lc, l, fg).Absolute().Top(top).Left(st.scroll.X).Height(w6DiffRow).Background(gut)
 				}

@@ -36,6 +36,9 @@ actor ThreadSocket {
     private var loop: Task<Void, Never>?
     /// The backoff wait between dials; `redialNow()` cuts it short.
     private var backoff: Task<Void, Never>?
+    /// A redial asked for while one was under way: if that one fails, the
+    /// next goes at once.
+    private var nudged = false
     private var stopped = false
     private var subscribers: [UUID: AsyncStream<ThreadEvent>.Continuation] = [:]
     private(set) var isConnected = false
@@ -81,11 +84,14 @@ actor ThreadSocket {
 
     /// The tunnel came back or the user tapped retry: dial now instead of
     /// waiting out the backoff sleep.
-    func redialNow() { backoff?.cancel() }
+    func redialNow() {
+        backoff?.cancel()
+        nudged = socket == nil
+    }
 
     /// Tear down the current socket so the loop dials again immediately.
     func kick() async {
-        backoff?.cancel()
+        redialNow()
         await socket?.close()
     }
 
@@ -134,6 +140,7 @@ actor ThreadSocket {
                 Log.socket.info("threads socket dialing")
                 let s = try await backend.socket(path: "/ws/threads")
                 socket = s
+                nudged = false
                 session &+= 1
                 setConnected(true)
                 Log.socket.info("threads socket connected")
@@ -160,6 +167,7 @@ actor ThreadSocket {
                 delay = 0
                 continue
             }
+            if nudged { nudged = false; delay = 0 }
             Log.socket.info("threads socket redial in \(delay)s")
             if delay > 0 {
                 let seconds = delay
@@ -167,6 +175,7 @@ actor ThreadSocket {
                 backoff = wait
                 await wait.value
                 backoff = nil
+                nudged = false
             }
             delay = delay == 0 ? 1 : min(delay * 2, 8)
         }
@@ -218,6 +227,8 @@ actor ThreadSocket {
         var replyTo: ReplyTo?
         /// The voice message this text was spoken as (`userMessageMetadata.voice`).
         var voice: VoiceNote?
+        /// The skills the text names with `/` (`userMessageMetadata.slashSelectedSkills`).
+        var skills: [NamedSkill] = []
         /// What a side chat's turn may do, and what it is told for this
         /// turn alone (SideChat.swift).
         var side = SideTurn()
@@ -245,6 +256,7 @@ actor ThreadSocket {
         if let reply = r.replyTo { meta["replyTo"] = reply.json }
         if let cite = r.replyTo?.cite { meta["cite"] = cite.json }
         if let voice = r.voice { meta["voice"] = voice.json }
+        if !r.skills.isEmpty { meta["slashSelectedSkills"] = .array(r.skills.map(\.json)) }
         data["userMessageMetadata"] = .object(meta)
         data["fromQuickChat"] = false
         r.side.apply(to: &data)

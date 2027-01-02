@@ -480,12 +480,20 @@ func IsUnread(a *ActivityState, p Pane) bool {
 // AttentionCount is the conversations that ask something of the user:
 // one per tab. A finished run is news, not a request, and is not counted
 // (T3 badges approvals and questions, not completions). Snoozed panes
-// (e.g. auto-snoozed on a usage limit) are excluded. a is unused.
-func AttentionCount(s Snapshot, a *ActivityState) int {
+// (e.g. auto-snoozed on a usage limit) are excluded, and so are the chats
+// the user put away with their question (PutAway).
+func AttentionCount(s *State) int {
+	return attentionCount(s, func(*Pane) bool { return false })
+}
+
+// attentionCount is AttentionCount without the chats elsewhere says another
+// computer speaks for (mesh.go).
+func attentionCount(s *State, elsewhere func(*Pane) bool) int {
 	nowMs := time.Now().UnixMilli()
+	away := s.PutAway(nowMs)
 	n := 0
-	for _, p := range Leads(s) {
-		if p != nil && p.Agent != "" && p.AgentStatus == StatusBlocked && !p.IsSnoozed(nowMs) {
+	for _, p := range Leads(s.Snapshot) {
+		if p != nil && p.Agent != "" && p.AgentStatus == StatusBlocked && !p.IsSnoozed(nowMs) && !away(p.TabID) && !elsewhere(p) {
 			n++
 		}
 	}

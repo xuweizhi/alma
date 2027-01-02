@@ -41,7 +41,7 @@ func (a *App) sbStarMark(c *ui.Context, id string, size float32) (sbInk, bool) {
 // it has their box, icon and hover fill, so it stands level with the folder
 // beside it (Discord: INNOKSADK); in the centred title it is a row's mark.
 func (a *App) cvMark(c *ui.Context, p *theme.Palette, key string, icon *ui.SVG, ink, hot ui.Color, tip string) bool {
-	l := a.cvMetaLook()
+	l := a.cvMetaLook(c)
 	if !l.strip {
 		_, clicked := sbMarkButton(c, key, icon, 11, ink, hot, tip)
 		return clicked

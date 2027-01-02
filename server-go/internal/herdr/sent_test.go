@@ -3,6 +3,7 @@ package herdr
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/router"
 )
 
@@ -240,6 +243,8 @@ func TestSentFiles(t *testing.T) {
 		{`echo alma send file /tmp/a.pdf`, nil},
 		{`alma send text hello`, nil},
 		{`alma send file --chat c1 /tmp/a.pdf`, []string{"/tmp/a.pdf"}},
+		{`alma send file --caption /etc/passwd /tmp/a.pdf`, []string{"/tmp/a.pdf"}},
+		{`alma send file /tmp/a.pdf --caption "the plan"`, []string{"/tmp/a.pdf"}},
 		{`alma send widget "/tmp/w/chart.html" "Downloads"`, []string{"/tmp/w/chart.html"}},
 		{`2>/dev/null alma send file /tmp/a.pdf 2>&1`, []string{"/tmp/a.pdf"}},
 		{`sleep 1 & alma send file >/tmp/log /tmp/a.pdf`, []string{"/tmp/a.pdf"}},
@@ -247,5 +252,64 @@ func TestSentFiles(t *testing.T) {
 		if got := SentFiles(tc.cmd); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %v want %v", tc.cmd, got, tc.want)
 		}
+	}
+}
+
+type farFilesCore struct{ exec MachineExec }
+
+func (farFilesCore) Call(string, *jsonx.Object, time.Duration) (any, error) { return obj(), nil }
+func (farFilesCore) HasAgent(string) bool                                   { return false }
+func (c farFilesCore) MachineExec() MachineExec                             { return c.exec }
+
+// A page sent by an agent on another of hc's machines is there: what it
+// shows is read there, and a file that happens to have its path here is not
+// taken for it (postmortem 900).
+func TestSentOnMachine(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	page := filepath.Join(root, "out", "cmp.html")
+	pic := filepath.Join(root, "out", "a b.png")
+	write(t, page, "<img src='a b.png'>")
+	write(t, pic, "PNG")
+	transcript := filepath.Join(root, "sess.jsonl")
+	write(t, transcript, bashCall(t, "t1", `alma send widget "`+page+`"`)+bashResult(t, "t1", false))
+
+	var asked []string
+	core := farFilesCore{exec: func(machine, line string, _ int) (MachineResult, error) {
+		asked = append(asked, machine)
+		code, out := runSh(t, line)
+		return MachineResult{Code: code, Stdout: out}, nil
+	}}
+	s := &Service{DataDir: root, Transcript: func(context.Context, string) (string, string, string, string, bool, error) {
+		return transcript, "claude", "sess", "", true, nil
+	}, Runtime: &Runtime{
+		Sources: &PaneSources{o: PaneSourcesOptions{HasCore: true}},
+		Router:  &CallRouter{Core: core},
+	}}
+	ctx := context.Background()
+
+	if p, err := s.VerifySentFile(ctx, "hc:w1:p1", page); err != nil || p != page {
+		t.Fatalf("a pane of this computer: %q %v", p, err)
+	}
+	if _, serve, err := s.SentOnMachine(ctx, "hc:w1:p1", page); serve != nil || err != nil {
+		t.Fatalf("a pane of this computer is taken for a machine's: %v", err)
+	}
+	if p, err := s.VerifySentFile(ctx, "hc:studio/w1:p1", page); err == nil {
+		t.Fatalf("the machine's page is read here: %q", p)
+	}
+	p, serve, err := s.SentOnMachine(ctx, "hc:studio/w1:p1", page)
+	if err != nil || serve == nil || p != page {
+		t.Fatalf("the machine's page: %q %v", p, err)
+	}
+	w := httptest.NewRecorder()
+	serve(w, httptest.NewRequest("GET", "/", nil), pic)
+	if w.Code != 200 || w.Body.String() != "PNG" || w.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("got %d %q %q", w.Code, w.Body.String(), w.Header().Get("Content-Type"))
+	}
+	if !reflect.DeepEqual(asked, []string{"studio"}) {
+		t.Fatalf("asked %v", asked)
+	}
+	if _, serve, err := s.SentOnMachine(ctx, "hc:studio/w1:p1", pic); err == nil || serve != nil {
+		t.Fatal("a file the agent did not send passes for a page")
 	}
 }

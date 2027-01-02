@@ -119,7 +119,7 @@ func TestG247HistoryFilesInGo(t *testing.T) {
 
 	// A video the assistant sent is told as its path, never inlined: it would
 	// go along with every request, and every tool call (postmortem 604).
-	sent := `[{"id":"a","role":"assistant","parts":[{"type":"text","text":"done"},{"type":"file","mediaType":"video/mp4","filename":"cut.mp4","url":"` + base + `upload-clip"}]},` +
+	sent := `[{"id":"u0","role":"user","parts":[{"type":"text","text":"cut it"}]},{"id":"a","role":"assistant","parts":[{"type":"text","text":"done"},{"type":"file","mediaType":"video/mp4","filename":"cut.mp4","url":"` + base + `upload-clip"}]},` +
 		`{"id":"u","role":"user","parts":[{"type":"text","text":"run echo probe"}]}]`
 	b = &fakeFilesBridge{fakeHistoryNodeBridge: fakeHistoryNodeBridge{out: node}, record: true}
 	p = nodebridge.TurnPrepareResponse{TurnID: "t", ThreadID: "th", HistoryInGo: body(sent, false)}
@@ -134,7 +134,7 @@ func TestG247HistoryFilesInGo(t *testing.T) {
 	if !ok {
 		t.Fatal("PrepareTurnFile")
 	}
-	if n := got[0].Content[1]; n.Type != "text" || n.Text != `[File sent to the user: "cut.mp4" (video/mp4, 3 KB). A copy is at: `+video.Path+`]` {
+	if n := got[1].Content[1]; n.Type != "text" || n.Text != `[File sent to the user: "cut.mp4" (video/mp4, 3 KB). A copy is at: `+video.Path+`]` {
 		t.Errorf("sent video: %+v", n)
 	}
 	if b, err := os.ReadFile(video.Path); err != nil || !bytes.Equal(b, clip) {

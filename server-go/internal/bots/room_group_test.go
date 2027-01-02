@@ -637,6 +637,10 @@ func TestRoomIdenticalRepliesPostOnce(t *testing.T) {
 // goes out as it is, instead of nothing.
 func TestRoomHeldBudgetConverges(t *testing.T) {
 	g := newGroupFixture(t)
+	effort := "high"
+	if _, err := g.orch.Registry.UpdateBot(g.ctx, g.dev.ID, UpdateBotInput{ReasoningEffort: &effort}); err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	n := 0
 	g.host.mu.Lock()
@@ -664,6 +668,9 @@ func TestRoomHeldBudgetConverges(t *testing.T) {
 	for _, tr := range g.turns() {
 		if tr.BotID == g.dev.ID {
 			devTexts = append(devTexts, tr.UserText)
+			if tr.ReasoningEffort == nil || *tr.ReasoningEffort != effort {
+				t.Errorf("developer's turn %d lost its %s effort", len(devTexts), effort)
+			}
 		}
 	}
 	if len(devTexts) != 1+roomHeldCeiling {

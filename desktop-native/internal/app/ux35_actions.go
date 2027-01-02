@@ -330,7 +330,7 @@ func (a *App) ux35Crumb(c *ui.Context, p *theme.Palette, path string) {
 		tip += "  " + kbLabel(v)
 	}
 	b := ui.ButtonBase(c.Key("cv-run-action")).AlignItems(ui.Center).Label(tip).Tooltip(tip).Shrink(0)
-	l := a.cvMetaLook() // chatview_title.go: a tool's box in the title strip
+	l := a.cvMetaLook(c) // chatview_title.go: a tool's box in the title strip
 	fg := l.button(b, p, false)
 	b.Menu(func(m *ui.Menu) { a.ux35Menu(m, path) })
 	b.Children(func() {

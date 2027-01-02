@@ -9,6 +9,7 @@ package app
 // rail (artifacts_rail.go). Retro themes keep their centred title band.
 
 import (
+	"math"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -30,6 +31,41 @@ const (
 )
 
 type tbStripOpKey struct{}
+
+// tbWordsInk is how far over the baseline the middle of the words stands,
+// in ems: capitals, figures and CJK characters alike.
+const tbWordsInk = .365
+
+// tbWordsNudge is the margins over and under the strip's words of size fs
+// that set them on the icons' centre line in the interface's font. A font's
+// ascent and a line's leading are rounded to whole points, as in a browser,
+// so words of 13 points sat right in the system's font and those of 12.5
+// beside them rode .75 over the icons, and other fonts the other way round
+// (X: LockUrLep).
+func (a *App) tbWordsNudge(c *ui.Context, fs float32) (top, bottom float32) {
+	set, _ := a.uiSSetting("fontFamily").(string)
+	own := cgRootFont(c, set)
+	lang, family := cgDocFont(own)
+	if family == "" {
+		if family = own; family == "" {
+			family = c.Theme().Font
+		}
+	}
+	m := ui.Font{Family: family, Size: fs, Lang: lang}.Metrics()
+	up := float32(math.Round(float64(m.Ascent)))
+	down := float32(math.Round(float64(m.Descent)))
+	const line = cvCrumbFs * cvCrumbLH
+	base := up + float32(math.Floor(float64(line-up-down)/2)) - line/2 // the baseline, from the line's middle
+	// A centred child moves by half its margin. Under a quarter point
+	// there is nothing to see.
+	switch d := tbWordsInk*fs - base; {
+	case d >= .25:
+		return 2 * min(d, 2), 0
+	case d <= -.25:
+		return 0, 2 * min(-d, 2)
+	}
+	return 0, 0
+}
 
 // tbStripRects is where the strip's tool buttons were last laid out, in
 // order, the "…" button last: the e2e harness clicks them
@@ -74,6 +110,9 @@ func (a *App) tbStrip(c *ui.Context, p *theme.Palette, navShown bool) {
 	ts := a.states[a.current]
 	row := ui.Row(c.Key("tb-strip")).Grow(1).MinWidth(0).Height(iconBtn).AlignItems(ui.Center).Gap(8).
 		MarginEnd(a.tbStripEnd())
+	if qq2006On() {
+		row.Height(28).AlignItems(ui.End)
+	}
 	if navShown {
 		row.MarginStart(6.5)
 	}
@@ -137,7 +176,14 @@ type tbMetaState struct {
 	last   int     // the level it was last built at
 	level  int     // the level that shows
 	leanW  float32 // its width without the count
+	leanOK bool    // leanW was measured without it, not worked out
+	fullW  float32 // its width with the count, when it last did not fit (0: not seen)
+	fullC  float32 // what the count took then, by cvMetaCountW
 }
+
+// tbMetaSlack is the room past its worked-out width that the count needs
+// to come back.
+const tbMetaSlack = 6
 
 const (
 	tbMetaFull = iota
@@ -156,18 +202,32 @@ func (a *App) tbMeta(c *ui.Context, p *theme.Palette, t *api.Thread, ts *threadS
 		key += "\x00" + ws.Path + "\x00" + ws.Name
 	}
 	if key != m.key {
-		m.key, m.frames, m.leanW = key, 0, 0
+		*m = tbMetaState{key: key, last: m.last, level: m.level}
 	}
 	countW := a.cvMetaCountW(c, ts)
 	if m.leanW > 0 && room >= 0 {
+		// With the count gone, its width is only worked out. Taken at its
+		// word, a row a hair too narrow showed the count, found that it did
+		// not fit, hid it and worked out that it did, on and on
+		// (GitHub: #1419).
+		need := m.leanW + countW
+		if m.level != tbMetaFull {
+			need += tbMetaSlack
+			if m.fullW > 0 {
+				need = max(need, m.fullW-m.fullC+countW)
+			}
+		}
 		level := tbMetaNone
 		switch {
-		case m.leanW+countW <= room:
+		case need <= room:
 			level = tbMetaFull
 		case m.leanW <= room:
 			level = tbMetaLean
 		}
 		if level != m.level {
+			if m.level == tbMetaFull {
+				m.fullW, m.fullC = m.leanW+countW, countW
+			}
 			m.level = level
 			c.Invalidate()
 		}
@@ -176,6 +236,9 @@ func (a *App) tbMeta(c *ui.Context, p *theme.Palette, t *api.Thread, ts *threadS
 		return 0
 	}
 	row := ui.Row(c.Key("tb-meta")).Shrink(0).AlignItems(ui.Center)
+	if qq2006On() {
+		row.Margin(0, 0, 2, 0)
+	}
 	if m.level == tbMetaNone { // another conversation's: measure it first
 		row.Opacity(0).PassThrough()
 	}
@@ -187,11 +250,16 @@ func (a *App) tbMeta(c *ui.Context, p *theme.Palette, t *api.Thread, ts *threadS
 	case m.frames == 0:
 		c.Invalidate() // its width is there next frame
 	case !a.mrMetaSettling():
-		lean := w
-		if m.last == tbMetaFull {
+		lean, measured := w, m.last != tbMetaFull
+		if !measured {
 			lean -= countW
 		}
-		if lean = max(1, lean); lean != m.leanW {
+		lean = max(1, lean)
+		if measured && m.leanOK && abs32f(lean-m.leanW) > 1 {
+			m.fullW = 0 // something else in it came or went
+		}
+		m.leanOK = measured
+		if lean != m.leanW {
 			m.leanW = lean
 			c.Invalidate()
 		}
@@ -213,7 +281,7 @@ func (a *App) tbStripEnd() float32 {
 		end = max(end, r)
 	}
 	if rr, ok := a.srcResRight(); ok {
-		end = max(end, rr+22.75+8)
+		end = max(end, rr+a.srcResW()+8)
 	}
 	return end
 }
@@ -228,10 +296,18 @@ func (a *App) cvCrumb(c *ui.Context, p *theme.Palette, t *api.Thread, proj, sliv
 	}
 	pers := a.persThread(t.ID)
 	bot := a.botTitled(t.ID)          // its face and name alone, as a messenger's header
+	topicOf := a.botTopicFor(t.ID)    // the bot whose topic it is
 	room := a.botRoomFor(t.ID) != nil // so is a room: its project is where the bots work, not where it is
+	top, bottom := a.tbWordsNudge(c, cvCrumbFs)
 	row := ui.Row(c.Key("cv-crumb")).Shrink(1).MinWidth(0).AlignItems(ui.Center).Gap(6)
+	qq2006TabStyle(row)
 	row.Children(func() {
-		if ws := a.threadProjectWS(t.ID); ws != nil && !pers && bot == nil && !room && proj {
+		if qq2006On() {
+			ui.Image(c, qqSprites().buddy).Size(14, 14).Shrink(0)
+		}
+		if topicOf != nil && proj { // a bot's topic: the bot, then the topic
+			a.cvCrumbBot(c, p, topicOf, top, bottom) // bots_topics.go
+		} else if ws := a.threadProjectWS(t.ID); ws != nil && !pers && bot == nil && !room && proj {
 			name := sbWsName(ws)
 			label := sbShowInProjectLabel()
 			b := ui.ButtonBase(c.Key("cv-crumb-proj")).Shrink(1).MinWidth(0).MaxWidth(cvCrumbProj).Label(name).Description(label).
@@ -244,7 +320,7 @@ func (a *App) cvCrumb(c *ui.Context, p *theme.Palette, t *api.Thread, proj, sliv
 			b.Transition(colorFade(hoverDuration))
 			fg = fadeColor(b, fgKey{}, fg, hoverDuration)
 			b.Children(func() {
-				a.gwcRedact(ui.Text(c, name).FontSize(cvCrumbFs).LineHeight(cvCrumbLH).TextColor(fg).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0), fg, gwcBar)
+				a.gwcRedact(ui.Text(c, name).FontSize(cvCrumbFs).LineHeight(cvCrumbLH).TextColor(fg).MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Margin(top, 0, bottom, 0), fg, gwcBar)
 			})
 			mrTipBase(c, b, "cv-crumb-proj", .5, 0, 0, -slide, func(tip ui.Element) {
 				tbTipLook(c, p, tip, b, label, "")
@@ -252,11 +328,11 @@ func (a *App) cvCrumb(c *ui.Context, p *theme.Palette, t *api.Thread, proj, sliv
 			if b.Clicked() {
 				a.sbReveal(t.ID, true) // sb_reveal.go
 			}
-			ui.Text(c, "/").FontSize(cvCrumbFs).LineHeight(cvCrumbLH).TextColor(p.MutedForeground.Alpha(.5)).Shrink(0)
+			ui.Text(c, "/").FontSize(cvCrumbFs).LineHeight(cvCrumbLH).TextColor(p.MutedForeground.Alpha(.5)).Shrink(0).Margin(top, 0, bottom, 0)
 		}
 		if pers {
 			ui.Text(c, persName()).FontSize(cvCrumbFs).LineHeight(cvCrumbLH).FontWeight(500).TextColor(p.Foreground).
-				MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0)
+				MaxLines(1).Ellipsis("…").Shrink(1).MinWidth(0).Margin(top, 0, bottom, 0)
 			return
 		}
 		if bot != nil {
@@ -267,7 +343,7 @@ func (a *App) cvCrumb(c *ui.Context, p *theme.Palette, t *api.Thread, proj, sliv
 			}
 			botTitleFace(c, p, bot, 18, "crumb")
 			a.gwcRedact(ui.Text(c.Key("cv-crumb-title"), bot.Name).FontSize(cvCrumbFs).LineHeight(cvCrumbLH).FontWeight(500).
-				TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Shrink(1000).MinWidth(least), p.Foreground, gwcBar)
+				TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Shrink(1000).MinWidth(least).Margin(top, 0, bottom, 0), p.Foreground, gwcBar)
 			return
 		}
 		if room {
@@ -284,7 +360,7 @@ func (a *App) cvCrumb(c *ui.Context, p *theme.Palette, t *api.Thread, proj, sliv
 			least = min(cvCrumbTitle, natural)
 		}
 		tt := ui.Text(c.Key("cv-crumb-title"), text).FontSize(cvCrumbFs).LineHeight(cvCrumbLH).FontWeight(500).
-			TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Shrink(1000).MinWidth(least)
+			TextColor(p.Foreground).MaxLines(1).Ellipsis("…").Shrink(1000).MinWidth(least).Margin(top, 0, bottom, 0)
 		m1TitleDecorate(c, p, tt, t.ID, title, true, false) // m1_title.go: the pulse while it thinks, the caret
 		a.gwcRedact(tt, p.Foreground, gwcBar)
 	})
@@ -333,6 +409,9 @@ func (a *App) tbTools(c *ui.Context, p *theme.Palette, room float32) {
 		}
 	}
 	grp := ui.Row(c.Key("tb-tools")).Shrink(0).AlignItems(ui.Center).Gap(tbToolGap)
+	if qq2006On() {
+		grp.Margin(0, 0, 2, 0)
+	}
 	if !s.railPinned {
 		a.artPeekHover(c, s, grp.Hovered() || s.stripMenuOpen, "strip")
 	}

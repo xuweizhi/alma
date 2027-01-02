@@ -124,13 +124,16 @@ type BotTemplate struct {
 
 // CreateBotInput creates a persistent bot.
 type CreateBotInput struct {
-	ID              string            `json:"id,omitempty"`
-	Slug            string            `json:"slug,omitempty"`
-	Name            string            `json:"name"`
-	Avatar          *string           `json:"avatar,omitempty"`
-	Color           string            `json:"color,omitempty"`
-	Description     string            `json:"description,omitempty"`
-	Soul            string            `json:"soul,omitempty"`
+	ID          string  `json:"id,omitempty"`
+	Slug        string  `json:"slug,omitempty"`
+	slugWish    bool    // nobody typed Slug: taken, the next free one does
+	Name        string  `json:"name"`
+	Avatar      *string `json:"avatar,omitempty"`
+	Color       string  `json:"color,omitempty"`
+	Description string  `json:"description,omitempty"`
+	Soul        string  `json:"soul,omitempty"`
+	// Role is the name of a role file the bot starts from (roles.go).
+	Role            string            `json:"role,omitempty"`
 	Model           *string           `json:"model,omitempty"`
 	ReasoningEffort *string           `json:"reasoningEffort,omitempty"`
 	WorkspaceID     *string           `json:"workspaceId,omitempty"`
@@ -145,27 +148,27 @@ type CreateBotInput struct {
 
 // UpdateBotInput patches a bot profile (non-nil fields applied).
 type UpdateBotInput struct {
-	Slug               *string
-	Name               *string
-	Avatar             *string
-	ClearAvatar        bool
-	Color              *string
-	Description        *string
-	Soul               *string
-	DmThreadID         *string
-	ClearDmThreadID    bool
-	Model              *string
-	ClearModel         bool
-	ReasoningEffort    *string
-	ClearEffort        bool
-	WorkspaceID        *string
-	ClearWorkspaceID   bool
-	Permissions        map[string]string
-	ClearPermissions   bool
-	DailyBudgetUsd     *float64
-	ClearDailyBudget   bool
-	Proactive          *bool
-	Enabled            *bool
+	Slug             *string
+	Name             *string
+	Avatar           *string
+	ClearAvatar      bool
+	Color            *string
+	Description      *string
+	Soul             *string
+	DmThreadID       *string
+	ClearDmThreadID  bool
+	Model            *string
+	ClearModel       bool
+	ReasoningEffort  *string
+	ClearEffort      bool
+	WorkspaceID      *string
+	ClearWorkspaceID bool
+	Permissions      map[string]string
+	ClearPermissions bool
+	DailyBudgetUsd   *float64
+	ClearDailyBudget bool
+	Proactive        *bool
+	Enabled          *bool
 }
 
 // JoinGroupInput adds/updates a bot's membership in a Team channel or external group.
@@ -188,6 +191,20 @@ type BotProposal struct {
 	Status          string         `json:"status"` // pending | approved | denied
 	CreatedBotID    string         `json:"createdBotId,omitempty"`
 	CreatedAt       string         `json:"createdAt"`
+	// Application is set when nobody asked for this bot: it applies for a
+	// position the person's own chats and sessions show is open (recruit).
+	Application *BotApplication `json:"application,omitempty"`
+}
+
+// BotApplication is what an applicant says. All the bot would be told about
+// its work is in here, so the person reads everything they say yes to.
+type BotApplication struct {
+	Project     string   `json:"project,omitempty"` // "" = no project of its own
+	ProjectPath string   `json:"projectPath,omitempty"`
+	Role        string   `json:"role"`  // recruit's id of the position
+	Title       string   `json:"title"` // the position in the person's language
+	Duties      []string `json:"duties,omitempty"`
+	Hello       string   `json:"hello,omitempty"` // its first message once hired
 }
 
 type runtimeState struct {
@@ -203,8 +220,8 @@ var (
 	validPlatforms   = map[string]bool{"team": true, "telegram": true, "discord": true, "feishu": true, "lark": true, "weixin": true}
 	slugNonAlnumRE   = lazyre.New(`[^a-z0-9_-]+`)
 	slugCollapseRE   = lazyre.New(`[-_]{2,}`)
-	hexColorRE      = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
-	botColorPalette = []string{
+	hexColorRE       = lazyre.New(`^#[0-9a-fA-F]{3,8}$`)
+	botColorPalette  = []string{
 		"#1f1f23", "#52647a", "#527966", "#9a6374", "#a8844c", "#565e8a",
 		"#447478", "#735f84", "#a86452", "#7c6352", "#6b6b70", "#eceae4",
 	}
@@ -321,6 +338,9 @@ func NormalizeBotSlug(raw string) string {
 	return s
 }
 
+// soulGroupChat is how a bot behaves among other bots.
+const soulGroupChat = `- When working in a group chat or room with other bots, stay in your lane, challenge weak assumptions constructively, and say "(no output)" if you have nothing new to add.`
+
 func starterSoul(name, description string) string {
 	desc := strings.TrimSpace(description)
 	if desc == "" {
@@ -335,7 +355,7 @@ func starterSoul(name, description string) string {
 		"## Working Style",
 		"- Be direct, grounded, and collaborative.",
 		"- Match the user's language.",
-		`- When working in a group chat or room with other bots, stay in your lane, challenge weak assumptions constructively, and say "(no output)" if you have nothing new to add.`,
+		soulGroupChat,
 		"",
 		"## Evolved Traits",
 		"",
@@ -386,7 +406,7 @@ type Registry struct {
 	configDir string
 	// Trash moves a deleted bot's folder to the user's trash; nil, or an
 	// error from it (Windows has none), keeps it in bots/.deleted.
-	Trash func(path string) error
+	Trash     func(path string) error
 	stateFile string
 	// uiLang reports Settings → General → Language ("" when unread or "auto"):
 	// templates are instantiated in it so a bot created from a template is not
@@ -462,6 +482,9 @@ func (r *Registry) AddOnChange(fn func()) {
 	r.onChanges = append(r.onChanges, fn)
 	r.mu.Unlock()
 }
+
+// Changed tells the clients to read the bots again.
+func (r *Registry) Changed() { r.emitChange() }
 
 func (r *Registry) emitChange() {
 	r.mu.Lock()
@@ -838,10 +861,10 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 	if _, err := r.EnsureDefaultBot(ctx, ""); err != nil {
 		return nil, err
 	}
-	name := strings.TrimSpace(in.Name)
-	if len(name) > 64 {
-		name = name[:64]
+	if err := in.fromRole(); err != nil {
+		return nil, err
 	}
+	name := clipBytes(strings.TrimSpace(in.Name), 64)
 	if name == "" {
 		return nil, berr(400, "Bot name is required")
 	}
@@ -860,7 +883,7 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 		if err != nil {
 			return nil, err
 		}
-		if in.Slug != "" && attempt == 0 {
+		if in.Slug != "" && !in.slugWish && attempt == 0 {
 			return nil, berr(409, fmt.Sprintf("Bot slug @%s is already in use", slug))
 		}
 		slug = fmt.Sprintf("%s-%d", baseSlug, attempt+2)
@@ -880,10 +903,7 @@ func (r *Registry) CreateBot(ctx context.Context, in CreateBotInput) (*BotProfil
 	if in.Avatar != nil && strings.TrimSpace(*in.Avatar) != "" {
 		avatar = avatarToken(*in.Avatar)
 	}
-	desc := strings.TrimSpace(in.Description)
-	if len(desc) > 500 {
-		desc = desc[:500]
-	}
+	desc := clipBytes(strings.TrimSpace(in.Description), 500)
 
 	soulPath := filepath.Join(r.configDir, "bots", id, "SOUL.md")
 	soulContent := in.Soul
@@ -986,9 +1006,7 @@ func (r *Registry) UpdateBot(ctx context.Context, idOrSlug string, in UpdateBotI
 	name := existing.Name
 	if in.Name != nil {
 		n := strings.TrimSpace(*in.Name)
-		if len(n) > 64 {
-			n = n[:64]
-		}
+		n = clipBytes(n, 64)
 		if n == "" {
 			return nil, berr(400, "Bot name cannot be empty")
 		}
@@ -1013,9 +1031,7 @@ func (r *Registry) UpdateBot(ctx context.Context, idOrSlug string, in UpdateBotI
 	desc := existing.Description
 	if in.Description != nil {
 		d := strings.TrimSpace(*in.Description)
-		if len(d) > 500 {
-			d = d[:500]
-		}
+		d = clipBytes(d, 500)
 		desc = d
 	}
 	dm := existing.DmThreadID
@@ -1281,10 +1297,14 @@ func (r *Registry) WriteUser(bot *BotProfile, content string) error {
 	return nil
 }
 
-// ListTemplates returns starter templates for one-click bot creation.
-func (r *Registry) ListTemplates() []BotTemplate {
+// ListTemplates returns the starter templates in the UI language: a form
+// filled in from one shows what the bot made from it will be.
+func (r *Registry) ListTemplates(ctx context.Context) []BotTemplate {
+	lang := r.language(ctx)
 	out := make([]BotTemplate, len(defaultTemplates))
-	copy(out, defaultTemplates)
+	for i, tpl := range defaultTemplates {
+		out[i] = localizedTemplate(tpl, lang)
+	}
 	return out
 }
 
@@ -1308,6 +1328,7 @@ func (r *Registry) CreateBotFromTemplate(ctx context.Context, templateID string,
 	in := CreateBotInput{
 		Name:        local.Name,
 		Slug:        local.Slug,
+		slugWish:    true, // a second Designer is @designer-2
 		Color:       local.Color,
 		Description: local.Description,
 		Soul:        local.Soul,
@@ -1318,11 +1339,19 @@ func (r *Registry) CreateBotFromTemplate(ctx context.Context, templateID string,
 		m := tpl.Model
 		in.Model = &m
 	}
-	if strings.TrimSpace(overrides.Name) != "" {
+	if name := strings.TrimSpace(overrides.Name); name != "" {
+		// Its own name gives the handle too, unless there is nothing in it
+		// to make one of (小美): then the template's says more than bot-3fa2c1.
+		if name != local.Name && strings.Trim(slugNonAlnumRE.ReplaceAllString(strings.ToLower(name), ""), "-_") != "" {
+			in.Slug = name
+		}
+		if rest, ok := strings.CutPrefix(in.Soul, "# "+local.Name+"\n"); ok {
+			in.Soul = "# " + name + "\n" + rest // who it is, by its own name
+		}
 		in.Name = overrides.Name
 	}
 	if strings.TrimSpace(overrides.Slug) != "" {
-		in.Slug = overrides.Slug
+		in.Slug, in.slugWish = overrides.Slug, false
 	}
 	if overrides.Avatar != nil {
 		in.Avatar = overrides.Avatar
@@ -1755,24 +1784,21 @@ func (r *Registry) IsOverBudget(bot *BotProfile) bool {
 
 // ProposeBot records a bot-initiated suggestion for a new bot (requires user approval).
 func (r *Registry) ProposeBot(proposedByBotID string, input CreateBotInput, reason, sourceThreadID string) (*BotProposal, error) {
-	name := strings.TrimSpace(input.Name)
-	if name == "" {
+	return r.propose(BotProposal{ProposedByBotID: proposedByBotID, SourceThreadID: sourceThreadID, Input: input, Reason: reason})
+}
+
+// Apply records a bot's own application for a position.
+func (r *Registry) Apply(input CreateBotInput, reason string, app BotApplication) (*BotProposal, error) {
+	return r.propose(BotProposal{Input: input, Reason: reason, Application: &app})
+}
+
+func (r *Registry) propose(p BotProposal) (*BotProposal, error) {
+	p.Input.Name = strings.TrimSpace(p.Input.Name)
+	if p.Input.Name == "" {
 		return nil, berr(400, "Proposed bot name is required")
 	}
-	input.Name = name
-	reason = strings.TrimSpace(reason)
-	if len(reason) > 400 {
-		reason = reason[:400]
-	}
-	p := BotProposal{
-		ID:              "bprop_" + shortID(),
-		ProposedByBotID: proposedByBotID,
-		SourceThreadID:  sourceThreadID,
-		Input:           input,
-		Reason:          reason,
-		Status:          "pending",
-		CreatedAt:       nowISO(),
-	}
+	p.ID, p.Status, p.CreatedAt = "bprop_"+shortID(), "pending", nowISO()
+	p.Reason = clipBytes(strings.TrimSpace(p.Reason), 1200)
 	r.mu.Lock()
 	r.state.Proposals = append(r.state.Proposals, p)
 	if len(r.state.Proposals) > 100 {
@@ -1797,53 +1823,107 @@ func (r *Registry) ListProposals(onlyPending bool) []BotProposal {
 	return out
 }
 
-// DecideProposal approves (creating the bot) or denies a pending proposal.
-func (r *Registry) DecideProposal(ctx context.Context, id string, approve bool) (*BotProposal, *BotProfile, error) {
-	r.mu.Lock()
-	idx := -1
+// proposalLocked finds a proposal by its id or the start of it.
+func (r *Registry) proposalLocked(id string) *BotProposal {
 	for i := range r.state.Proposals {
-		if r.state.Proposals[i].ID == id || strings.HasPrefix(r.state.Proposals[i].ID, id) {
-			idx = i
-			break
+		if id != "" && strings.HasPrefix(r.state.Proposals[i].ID, id) {
+			return &r.state.Proposals[i]
 		}
 	}
-	if idx < 0 {
+	return nil
+}
+
+// DecideProposal approves (creating the bot) or denies a pending proposal.
+// own is what the person changed before saying yes: blank fields keep what
+// was proposed.
+func (r *Registry) DecideProposal(ctx context.Context, id string, approve bool, own CreateBotInput) (*BotProposal, *BotProfile, error) {
+	r.mu.Lock()
+	p := r.proposalLocked(id)
+	if p == nil {
 		r.mu.Unlock()
 		return nil, nil, berr(404, "Proposal not found")
 	}
-	if r.state.Proposals[idx].Status != "pending" {
-		st := r.state.Proposals[idx].Status
+	if p.Status != "pending" {
+		st := p.Status
 		r.mu.Unlock()
 		return nil, nil, berr(409, "Proposal already "+st)
 	}
-	input := r.state.Proposals[idx].Input
+	id = p.ID
+	input := p.Input
+	// Out of the list while the bot is made: a second yes makes no second bot.
+	p.Status = "approved"
+	if !approve {
+		p.Status = "denied"
+	}
 	r.mu.Unlock()
 
 	var created *BotProfile
 	if approve {
 		var err error
-		created, err = r.CreateBot(ctx, input)
-		if err != nil {
+		if created, err = r.CreateBot(ctx, input.with(own)); err != nil {
+			r.mu.Lock()
+			if p := r.proposalLocked(id); p != nil {
+				p.Status = "pending"
+			}
+			r.mu.Unlock()
 			return nil, nil, err
 		}
 	}
 
 	r.mu.Lock()
-	if idx < len(r.state.Proposals) {
-		if approve {
-			r.state.Proposals[idx].Status = "approved"
-			if created != nil {
-				r.state.Proposals[idx].CreatedBotID = created.ID
-			}
-		} else {
-			r.state.Proposals[idx].Status = "denied"
+	var out BotProposal
+	if p := r.proposalLocked(id); p != nil {
+		if created != nil {
+			p.CreatedBotID = created.ID
 		}
+		out = *p
 	}
-	out := r.state.Proposals[idx]
 	r.saveStateLocked()
 	r.mu.Unlock()
 	r.emitChange()
 	return &out, created, nil
+}
+
+// ReopenProposal takes back a no.
+func (r *Registry) ReopenProposal(id string) (*BotProposal, error) {
+	r.mu.Lock()
+	p := r.proposalLocked(id)
+	if p == nil || p.Status != "denied" {
+		r.mu.Unlock()
+		return nil, berr(404, "Proposal not found")
+	}
+	p.Status = "pending"
+	out := *p
+	r.saveStateLocked()
+	r.mu.Unlock()
+	r.emitChange()
+	return &out, nil
+}
+
+// with is a proposed bot with the person's own changes. Nobody typed its
+// handle, so a taken one gets a number. A new name is also the one its
+// SOUL.md starts with.
+func (in CreateBotInput) with(own CreateBotInput) CreateBotInput {
+	in.slugWish = true
+	if n := strings.TrimSpace(own.Name); n != "" && n != in.Name {
+		if rest, ok := strings.CutPrefix(in.Soul, "# "+in.Name+"\n"); ok {
+			in.Soul = "# " + n + "\n" + rest
+		}
+		in.Name = n
+	}
+	if own.Avatar != nil && strings.TrimSpace(*own.Avatar) != "" {
+		in.Avatar = own.Avatar
+	}
+	if strings.TrimSpace(own.Color) != "" {
+		in.Color = own.Color
+	}
+	if strings.TrimSpace(own.Description) != "" {
+		in.Description = own.Description
+	}
+	if own.Model != nil {
+		in.Model = own.Model
+	}
+	return in
 }
 
 func (r *Registry) loadState() {

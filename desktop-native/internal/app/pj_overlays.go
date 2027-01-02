@@ -18,10 +18,8 @@ func init() {
 }
 
 // pjOverlays is every window-wide layer this area owns, over the main
-// view: the global dialogs, the crystal dialog and the first-run
-// permissions screen.
+// view: the global dialogs and the crystal dialog.
 func (a *App) pjOverlays(c *ui.Context, p *theme.Palette) {
-	a.pjPermissionsGate(c, p)
 	a.pjProjectCardDialog(c, p)
 	a.pjTimeCluesDialog(c, p)
 	a.pjScratchDialog(c, p)
@@ -83,6 +81,9 @@ func (a *App) pjOpenReference(uri, threadID string) {
 					return
 				}
 				if a.c2OpenRoute(nav.Route) { // c2_refs.go: nav.route before the toast
+					return
+				}
+				if r.Exists && a.almaRefFile(r.Payload) { // alma_links.go: no workspace open here
 					return
 				}
 				var pl struct {

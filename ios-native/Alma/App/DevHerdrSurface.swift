@@ -14,6 +14,8 @@ import SwiftUI
 /// ALMA_DEV_HERDR_FOLDERS=<workspace>: that workspace's Folders sheet opens.
 /// ALMA_DEV_HERDR_WORKTREE=<workspace>: that workspace's Worktree sheet opens.
 /// ALMA_DEV_HERDR_SENT=1: p3's agent has sent files with `alma send`.
+/// ALMA_DEV_HERDR_PAPER=white|black: p3's agent has sent a run of pages all
+/// that colour, which the bar's glass stands over however far it scrolls.
 /// ALMA_DEV_HERDR_MERMAID=1: p3's reply holds a mermaid flowchart.
 /// ALMA_DEV_HERDR_REPLY=1: a reply comes in live 2.5s after a chat opens.
 /// ALMA_DEV_HERDR_CODEX=1: p4's calls have all finished and a note follows.
@@ -23,12 +25,18 @@ import SwiftUI
 /// ALMA_DEV_HERDR_RECAP=1: a chat of the default fixture has a recap after
 /// its first turn, and asking for one makes another after its last reply,
 /// 2s on (as Claude Code's away summary); =none: the Mac is too old (404).
+/// ALMA_DEV_HERDR_ICONS=1: the Mac found a logo in alma's folder (w1); the
+/// other workspaces wear their letter. =mark: and in w2's a black mark with
+/// nothing behind it, which stands on a plate in dark.
 /// ALMA_DEV_HERDR_ARCHIVED=open: the Archived page opens; =0: none archived;
 /// =many: it opens with enough chats for its search field.
 /// ALMA_DEV_HERDR_MANY=1: dozens of chats over two months, with times.
 /// ALMA_DEV_HERDR_ANSWERED=1: no chat waits on you; one old one finished.
 /// ALMA_DEV_HERDR_FILE_ROOT=<dir>: /api/herdr/file answers from that folder,
-/// by file name (the pictures of an ALMA_DEV_HERDR_CHAT_FILE chat).
+/// by file name (the pictures of an ALMA_DEV_HERDR_CHAT_FILE chat). The files
+/// its replies name come from there too, a.pdf's first page as a.pdf.face.jpg.
+/// ALMA_DEV_HERDR_SUBTREE=1: p4 has a subagent at work, and another that has
+/// stopped to wait for the two it started; =deep: one of those has its own.
 /// ALMA_DEV_HERDR_BLOCK=<seconds>: p1 works, then asks, that many seconds on.
 /// ALMA_DEV_HERDR_READ_MS=<ms>: each screen read takes that long.
 /// ALMA_DEV_HERDR_HISTORY=<n>: p1 has n lines above its screen ("hist 0000"
@@ -469,6 +477,31 @@ enum DevHerdrFixture {
         ["id": "haiku", "label": "Haiku", "efforts": []],
     ]
 
+    /// A project's logo as GET /api/herdr/workspace-icons sends one.
+    @MainActor static func logo() -> String {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).pngData { c in
+            UIColor(red: 0.16, green: 0.45, blue: 0.86, alpha: 1).setFill()
+            c.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            UIColor.white.setFill()
+            c.cgContext.fillEllipse(in: CGRect(x: 16, y: 16, width: 32, height: 32))
+        }
+        return "data:image/png;base64," + png.base64EncodedString()
+    }
+
+    /// A black ring with nothing behind it.
+    @MainActor static func blackMark() -> String {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 96), format: format).pngData { c in
+            UIColor(red: 0.12, green: 0.11, blue: 0.10, alpha: 1).setStroke()
+            c.cgContext.setLineWidth(14)
+            c.cgContext.strokeEllipse(in: CGRect(x: 12, y: 12, width: 72, height: 72))
+        }
+        return "data:image/png;base64," + png.base64EncodedString()
+    }
+
     /// GET /api/herdr/landed: p1 has uncommitted changes beside its PR, p5's
     /// branch is 3 commits ahead of origin/main, p8's work is all in.
     /// ALMA_DEV_HERDR_LANDED=none turns the route off.
@@ -509,6 +542,28 @@ enum DevHerdrFixture {
 
     static func iso(_ secondsAgo: Double) -> JSONValue {
         .string(ISO8601DateFormatter().string(from: now.addingTimeInterval(-secondsAgo)))
+    }
+
+    /// What the Mac reads beside p4's chat (ALMA_DEV_HERDR_SUBTREE): the
+    /// subagents a subagent started, under the one they hang on.
+    static func subagentTree(deep: Bool) -> JSONValue {
+        func row(_ id: String, _ parent: String?, _ type: String, _ description: String, _ ago: Double, ended: Double? = nil) -> JSONValue {
+            var o: [String: JSONValue] = [
+                "id": .string(id), "kind": "tool", "time": iso(ago),
+                "tool": ["id": .string(id), "name": "Agent", "done": .bool(ended != nil),
+                         "input": ["subagent_type": .string(type), "description": .string(description)]],
+            ]
+            if let parent { o["parent"] = .string(parent) }
+            if let ended { o["ended"] = iso(ended) }
+            return .object(o)
+        }
+        var rows = [
+            row("t4", nil, "general-purpose", "Update the mobile apps (iOS and Android)", 756, ended: 49),
+            row("n1", "t4", "general-purpose", "Update the iOS app", 736, ended: deep ? 20 : nil),
+        ]
+        if deep { rows.append(row("n3", "n1", "Explore", "Find where the clock is drawn", 95)) }
+        rows.append(row("n2", "t4", "general-purpose", "Update the Android app", 734))
+        return .array(rows)
     }
 
     /// Antigravity's chat when it refused the turn: the message sent, no reply.
@@ -873,6 +928,11 @@ enum DevHerdrFixture {
             items[items.count - 1] = ["id": "w10", "kind": "tool", "time": iso(40), "tool": ["id": "a7", "name": "Edit", "done": true, "input": ["file_path": "/Users/me/alma/ios-native/AlmaUITests/MenuUITests.swift", "old_string": "app.buttons[\"Settings\"].tap()", "new_string": "XCTAssertTrue(app.buttons[\"Settings\"].waitForExistence(timeout: 2))\napp.buttons[\"Settings\"].tap()"]]]
             items.append(["id": "w13", "kind": "assistant", "time": iso(20), "text": "Waiting for the button before tapping it; running the test again."])
         }
+        // The chat's own of ALMA_DEV_HERDR_SUBTREE: the first has returned.
+        if ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_SUBTREE"] != nil {
+            items.append(["id": "w14", "kind": "tool", "time": iso(756), "tool": ["id": "t4", "name": "Agent", "done": true, "input": ["subagent_type": "general-purpose", "description": "Update the mobile apps (iOS and Android)"], "result": "Waiting for both apps."]])
+            items.append(["id": "w15", "kind": "tool", "time": iso(608), "tool": ["id": "t5", "name": "Agent", "done": false, "input": ["subagent_type": "Explore", "description": "Find every menu test"]]])
+        }
         // A finished subagent among the live steps: ALMA_DEV_HERDR_SUBAGENT_CARD=1.
         // 20 s in, four more steps push it out of the live tail.
         if ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_SUBAGENT_CARD"] == "1" {
@@ -925,9 +985,24 @@ enum DevHerdrFixture {
                 ["id": "f3", "kind": "assistant", "time": iso(1170), "text": "Sent it to your phone."],
                 ["id": "f4", "kind": "user", "time": iso(300), "text": "Export the release notes as a PDF and send it to me, with the downloads chart."],
                 ["id": "f5", "kind": "tool", "time": iso(280), "tool": ["id": "m2", "name": "Bash", "done": true, "input": ["command": "pandoc NOTES.md -o \"/Users/me/alma/out/Release notes 0.4.670.pdf\"", "description": "Export the notes"], "result": ""]],
-                ["id": "f6", "kind": "tool", "time": iso(260), "tool": ["id": "m3", "name": "Bash", "done": true, "input": ["command": "A=$(command -v alma || echo ~/.local/bin/alma); \"$A\" send file \"/Users/me/alma/out/Release notes 0.4.670.pdf\"; \"$A\" send photo ~/alma/out/downloads.png; echo \"exit $?\"", "description": "Send the notes and the chart"], "result": "✅ Sent /Users/me/alma/out/Release notes 0.4.670.pdf to the user: it shows in their Alma chat as a file they can open.\n✅ Sent /Users/me/alma/out/downloads.png to the user: it shows in their Alma chat as a file they can open.\nexit 0"]],
+                ["id": "f6", "kind": "tool", "time": iso(260), "tool": ["id": "m3", "name": "Bash", "done": true, "input": ["command": "A=$(command -v alma || echo ~/.local/bin/alma); \"$A\" send file \"/Users/me/alma/out/Release notes 0.4.670.pdf\" \"$NOTES\"; \"$A\" send photo ~/alma/out/downloads.png \"$CHART\"; \"$A\" send video ~/alma/out/handoff.mp4 \"$CLIP\"; echo \"exit $?\"", "description": "Send the notes and the chart"], "result": "✅ Sent /Users/me/alma/out/Release notes 0.4.670.pdf to the user: it shows in their Alma chat as a file they can open.\nCaption: What changed in 0.4.670, for users: sent files, faster search, and the fixes\n✅ Sent /Users/me/alma/out/downloads.png to the user: it shows in their Alma chat as a file they can open.\nCaption: Downloads by platform in the last 30 days\n✅ Sent /Users/me/alma/out/handoff.mp4 to the user: it shows in their Alma chat as a file they can open.\nCaption: Handing a chat from the desktop to the phone, twelve seconds, no sound\nexit 0"]],
                 ["id": "f6w", "kind": "tool", "time": iso(250), "tool": ["id": "m4", "name": "Bash", "done": true, "input": ["command": "alma send widget /Users/me/alma/out/downloads.html \"Downloads by platform\"", "description": "Send a live chart"], "result": "Sent."]],
                 ["id": "f7", "kind": "assistant", "time": iso(240), "text": "Sent you the release notes as a PDF, and the downloads chart."],
+            ],
+        ]
+    }
+
+    /// A finished chat (p3, ALMA_DEV_HERDR_PAPER) of eight pictures sent one
+    /// after another, each a blank page.
+    static func paperChat(_ shade: String) -> JSONValue {
+        let paths = (1...8).map { "/Users/me/alma/out/\($0)-\(shade)-paper.png" }
+        let printed = paths.map { "✅ Sent \($0) to the user: it shows in their Alma chat as a file they can open." }.joined(separator: "\n")
+        return [
+            "start": 0, "end": 4000,
+            "items": [
+                ["id": "g1", "kind": "user", "time": iso(300), "text": "Send me the pages."],
+                ["id": "g2", "kind": "tool", "time": iso(260), "tool": ["id": "n1", "name": "Bash", "done": true, "input": ["command": .string("alma send photo " + paths.joined(separator: " ")), "description": "Send the pages"], "result": .string(printed)]],
+                ["id": "g3", "kind": "assistant", "time": iso(240), "text": "Sent you all eight."],
             ],
         ]
     }
@@ -978,6 +1053,15 @@ enum DevHerdrFixture {
                 ("Alma 0.4.670" as NSString).draw(at: CGPoint(x: 72, y: 72), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 28)])
                 ("Release notes\n\n• Agents' sent files open from the phone.\n• Faster thread search.\n• Fixes for the menu test flake." as NSString)
                     .draw(in: CGRect(x: 72, y: 124, width: 468, height: 400), withAttributes: [.font: UIFont.systemFont(ofSize: 16)])
+            }
+        }
+        if path.hasSuffix("-paper.png") {
+            let size = CGSize(width: 1200, height: 900)
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            return UIGraphicsImageRenderer(size: size, format: fmt).pngData { c in
+                UIColor(white: path.hasSuffix("-white-paper.png") ? 1 : 0, alpha: 1).setFill()
+                c.fill(CGRect(origin: .zero, size: size))
             }
         }
         if path.hasSuffix("-shot.jpg") {
@@ -1485,6 +1569,7 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
         let codeURL = pane == "p3" && env["ALMA_DEV_HERDR_CODEURL"] == "1"
         if pane == "p3" && env["ALMA_DEV_HERDR_THOUGHTS"] == "1" { return DevHerdrFixture.stepThoughtsChat }
         if pane == "p3" && env["ALMA_DEV_HERDR_RAIL"] == "1" { return DevHerdrFixture.railChat }
+        if pane == "p3", let shade = env["ALMA_DEV_HERDR_PAPER"] { return DevHerdrFixture.paperChat(shade) }
         if pane == "p4", let n = Int(env["ALMA_DEV_HERDR_LONG"] ?? "") { return DevHerdrFixture.longChat(n) }
         return codeURL ? DevHerdrFixture.codeURLChat : mermaid ? DevHerdrFixture.mermaidChat : pane == "p9" ? DevHerdrFixture.agyChat : pane == "p4" ? DevHerdrFixture.workingChat : cite ? DevHerdrFixture.citeChat : sent ? DevHerdrFixture.sentChat : edit ? DevHerdrFixture.editChat : DevHerdrFixture.chat
     }
@@ -1738,6 +1823,10 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
             var recaps = DevHerdrFixture.recaps
             if method != "POST" { recaps.removeLast() }
             json = ["session_id": .string("s-" + pane), "recaps": .array(recaps), "made": .bool(method == "POST")]
+        } else if path.hasPrefix("/api/herdr/workspace-icons"), let icons = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_ICONS"] {
+            var found: [String: JSONValue] = ["w1": .string(await DevHerdrFixture.logo())]
+            if icons == "mark" { found["w2"] = .string(await DevHerdrFixture.blackMark()) }
+            json = ["icons": .object(found)]
         } else if path.hasPrefix("/api/herdr/landed") {
             if ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_LANDED"] == "none" { return HTTPResponse(status: 404, headers: [:], body: Data()) }
             json = ["landed": DevHerdrFixture.landed]
@@ -1773,6 +1862,10 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
             if q.contains(where: { $0.name == "since" }) {
                 json = ["page": ["start": .number(Double(n)), "end": 1_000_000, "items": []], "session_id": "s-p4"]
             } else {
+                // ALMA_DEV_HERDR_OLDER_MS: how long an earlier page takes.
+                if q.contains(where: { $0.name == "before" }), let ms = Int(ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_OLDER_MS"] ?? "") {
+                    try await Task.sleep(for: .milliseconds(ms))
+                }
                 json = ["page": DevHerdrFixture.richPage(
                     n,
                     before: q.first { $0.name == "before" }?.value.flatMap(Int.init),
@@ -1818,6 +1911,9 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
             if pane == "p4", ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_QUEUED"] == "1" {
                 out["queued"] = [["id": "q1", "text": "Then run the whole UI suite once."]]
             }
+            if pane == "p4", let tree = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_SUBTREE"] {
+                out["subagents"] = DevHerdrFixture.subagentTree(deep: tree == "deep")
+            }
             json = .object(out)
         } else if path.hasPrefix("/api/herdr/file?"), let root = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_FILE_ROOT"] {
             // The pictures a saved chat (ALMA_DEV_HERDR_CHAT_FILE) shows, by
@@ -1828,9 +1924,31 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
                 return HTTPResponse(status: 404, headers: [:], body: Data())
             }
             return HTTPResponse(status: 200, headers: ["content-type": "image/png"], body: data)
+        } else if path.hasPrefix("/api/files-abs"), let root = ProcessInfo.processInfo.environment["ALMA_DEV_HERDR_FILE_ROOT"] {
+            let asked = URLComponents(string: path)
+            let file = asked?.queryItems?.first { $0.name == "path" }?.value ?? ""
+            let at = (root as NSString).appendingPathComponent((file as NSString).lastPathComponent)
+            guard let data = FileManager.default.contents(atPath: at) else {
+                return HTTPResponse(status: 404, headers: [:], body: JSONValue.object(["error": "File not found"]).encoded())
+            }
+            switch asked?.path {
+            case "/api/files-abs-face":
+                guard let face = FileManager.default.contents(atPath: at + ".face.jpg") else {
+                    return HTTPResponse(status: 404, headers: [:], body: JSONValue.object(["error": "No preview of this file"]).encoded())
+                }
+                return HTTPResponse(status: 200, headers: ["content-type": "image/jpeg", "x-alma-file-size": "\(data.count)"], body: face)
+            case "/api/files-abs-binary":
+                return HTTPResponse(status: 200, headers: ["content-type": "application/octet-stream"], body: data)
+            default:
+                let most = asked?.queryItems?.first { $0.name == "maxBytes" }?.value.flatMap(Int.init) ?? data.count
+                json = ["path": .string(file), "size": .number(Double(data.count)), "content": .string(String(decoding: data.prefix(most), as: UTF8.self))]
+            }
         } else if path.hasPrefix("/api/herdr/sent") {
             // Only what sentChat sent and is still there; the build is gone.
             let file = URLComponents(string: path)?.queryItems?.first { $0.name == "path" }?.value ?? ""
+            if file.hasSuffix(".mp4") {
+                return HTTPResponse(status: 200, headers: ["content-type": "video/mp4"], body: try await FakeChatFilesBackend.clip())
+            }
             guard let data = DevHerdrFixture.sentFile(file) else { return HTTPResponse(status: 404, headers: [:], body: Data()) }
             let type = file.hasSuffix(".pdf") ? "application/pdf" : file.hasSuffix(".html") ? "text/html" : "image/png"
             return HTTPResponse(status: 200, headers: ["content-type": type], body: data)
@@ -2068,8 +2186,16 @@ final class FakeHerdrBackend: Backend, @unchecked Sendable {
         return HTTPResponse(status: 200, headers: ["content-type": "application/json"], body: json.encoded())
     }
 
+    /// What a card or a player fetches a sent file with: the whole answer in
+    /// one piece.
     func stream(_ method: String, _ path: String, headers: [String: String], body: Data?) async throws -> (RelayResponseHead, AsyncThrowingStream<Data, Error>) {
-        throw URLError(.unsupportedURL)
+        guard path.hasPrefix("/api/herdr/sent") || path.hasPrefix("/api/files-abs-binary") else { throw URLError(.unsupportedURL) }
+        let r = try await request(method, path, headers: headers, body: body)
+        let head = RelayResponseHead(status: r.status, headers: r.headers.merging(["content-length": "\(r.body.count)"]) { $1 })
+        return (head, AsyncThrowingStream { c in
+            c.yield(r.body)
+            c.finish()
+        })
     }
 
     func socket(path: String) async throws -> any BackendSocket {

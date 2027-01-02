@@ -443,17 +443,26 @@ func (s *CoreSource) terminal(id string) (*jsonx.Object, error) {
 // told it is still there, waited, and was then refused its shell: "is not an
 // available shell: agy is running" (X: @JingDi21, GitHub: #242). On Windows
 // that is the process list's to say; fresh asks for a new one now rather than
-// every few seconds.
+// every few seconds, and also while something runs in front that hc has no
+// agent's name for: a list from before it was started would have it unknown
+// until the next one is due (postmortem/883).
 func (s *CoreSource) shellNow(id string, fresh bool) (*jsonx.Object, error) {
 	t, err := s.terminal(id)
 	if err != nil {
 		return nil, err
 	}
-	if statusAtShell(t) && liveLocal(t) && shellMayHoldAgent(s.opts.Windows, t) {
+	if liveLocal(t) && (statusAtShell(t) && shellMayHoldAgent(s.opts.Windows, t) || fresh && s.unnamedInFront(t)) {
 		s.awaitProcessList(fresh)
 	}
 	s.Status.DropLeftStatus([]*jsonx.Object{t})
 	return t, nil
+}
+
+// unnamedInFront is core-source.ts unnamedInFront: whether something runs in
+// front of a terminal's shell that may be an agent, or a wrapper on its way to
+// one, and neither hc nor the last process list names it.
+func (s *CoreSource) unnamedInFront(t *jsonx.Object) bool {
+	return fgPid(t) != 0 && (!IsShellTerminal(t) || wrapperOf(t) != "") && s.Claude.AgentOf(t) == ""
 }
 
 // tabCreateTarget resolves a space's remote ssh machine (if any) and effective
@@ -674,6 +683,10 @@ func (s *CoreSource) runFreeingPtys(params *jsonx.Object, failed error) (any, er
 // (hc:t3) the new tab's shell is started for: its terminal's parent.
 const CoreParentParam = "parent_pane"
 
+// CoreLeadParam is the same for a shell whose terminal is to have LeadLabel
+// and no parent.
+const CoreLeadParam = "lead_pane"
+
 // openShell is openShell: a shell in a new tab of a space, put in the
 // window the way Herdr.app would; on `machine` when given.
 func (s *CoreSource) openShell(spaceID, cwd, machine string) (string, error) {
@@ -704,6 +717,21 @@ func (s *CoreSource) openShellFor(spaceID, cwd, machine, parent string) (string,
 		return s.openShellOn(spaceID, cwd, machine)
 	}
 	return s.openShellParams(spaceID, cwd, nil)
+}
+
+// openShellCall is openShellFor for a tab.create or workspace.create on this
+// computer, by its CoreParentParam or CoreLeadParam. The label is there from
+// the terminal's first moment, so its row is never one of its own first.
+func (s *CoreSource) openShellCall(spaceID, cwd string, p *jsonx.Object) (string, error) {
+	lead := fromCoreID(paramStr(p, CoreLeadParam))
+	if lead == "" || strings.Contains(lead, "/") { // a label names a terminal beside it
+		return s.openShellFor(spaceID, cwd, "", paramStr(p, CoreParentParam))
+	}
+	return s.openShellParams(spaceID, cwd, func(run *jsonx.Object) {
+		if labels := objOf(run.Val("labels")); labels != nil {
+			labels.Set(LeadLabel, lead)
+		}
+	})
 }
 
 // openShellOn is openShell on another machine. Herdr Core starts it in its
@@ -1008,7 +1036,7 @@ func (s *CoreSource) callCore(method string, p *jsonx.Object, timeout time.Durat
 			if cwd = s.wslFolder(space, terms, cwd); cwd == "" {
 				cwd = s.home
 			}
-			address, err = s.openShellFor(spaceID, cwd, "", paramStr(p, CoreParentParam))
+			address, err = s.openShellCall(spaceID, cwd, p)
 		}
 		if err != nil {
 			return nil, err
@@ -1030,7 +1058,7 @@ func (s *CoreSource) callCore(method string, p *jsonx.Object, timeout time.Durat
 		}); err != nil {
 			return nil, err
 		}
-		address, err := s.openShellFor(id, cwd, "", paramStr(p, CoreParentParam))
+		address, err := s.openShellCall(id, cwd, p)
 		if err != nil {
 			return nil, err
 		}

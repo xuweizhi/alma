@@ -4,11 +4,14 @@ package app
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/yetone/alma/desktop-native/internal/api"
 )
 
 // TestE2EQuickSetup is a new user's first minutes: the intro can be
@@ -31,6 +34,12 @@ func TestE2EQuickSetup(t *testing.T) {
 		}
 	}
 
+	// What the card finds on this computer. Set on the card itself, it was
+	// overwritten when the real look's answer came late through the pump.
+	look := frQsProbe
+	frQsProbe = func(*api.Client) []string { return []string{"magpie"} }
+	defer func() { frQsProbe = look }()
+
 	p := &pump{ch: make(chan func(), 4096)}
 	a := New()
 	a.post = p.post
@@ -38,22 +47,42 @@ func TestE2EQuickSetup(t *testing.T) {
 	tt.SetScale(2)
 	a.Connect(base)
 	defer a.Close()
-	p.until(t, "connect", 20*time.Second, tt, func() bool { return a.connected && a.threadsReady && a.settingsTree != nil })
-	settle := func(d time.Duration) {
-		end := time.Now().Add(d)
-		for time.Now().Before(end) {
+	// Everything posted runs before the next frame, as in the app. One update
+	// a frame, at up to a second a frame on a busy Mac, left the reply queued
+	// long after the server had sent it.
+	drain := func() {
+		for {
 			select {
 			case fn := <-p.ch:
 				fn()
 			default:
+				return
 			}
-			tt.Advance(8 * time.Millisecond)
+		}
+	}
+	until := func(what string, d time.Duration, cond func() bool) {
+		t.Helper()
+		start, frames := time.Now(), 0
+		for drain(); !cond(); drain() {
+			if time.Since(start) > d {
+				t.Fatalf("timed out waiting for %s after %d frames", what, frames)
+			}
 			tt.Frame()
+			frames++
 			time.Sleep(2 * time.Millisecond)
 		}
 	}
+	settle := func(d time.Duration) {
+		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+			drain()
+			tt.Advance(8 * time.Millisecond)
+			tt.Frame()
+		}
+	}
+	until("connect", 20*time.Second, func() bool { return a.connected && a.threadsReady && a.settingsTree != nil })
 
 	// The intro: Skip is there on the audio check, and Start Now within ~6s.
+	onbAsksSound(t, true)
 	a.cvShowOnboarding()
 	settle(300 * time.Millisecond)
 	shot(t, tt, "qs-1-audio-check")
@@ -87,9 +116,8 @@ func TestE2EQuickSetup(t *testing.T) {
 
 	// The home card, no provider yet.
 	a.navigate("")
-	p.until(t, "no providers", 10*time.Second, tt, func() bool { return a.cv.provNone })
-	settle(2 * time.Second) // the probe for this computer's providers lands first
-	a.cv.qs.found = []string{"magpie"}
+	until("no providers", 10*time.Second, func() bool { return a.cv.provNone })
+	until("the look's answer", 30*time.Second, func() bool { return slices.Contains(a.cv.qs.found, "magpie") })
 	for _, dark := range []bool{false, true} {
 		tt.SetDark(dark)
 		settle(800 * time.Millisecond)
@@ -111,7 +139,7 @@ func TestE2EQuickSetup(t *testing.T) {
 	if err := tt.Click("Connect"); err != nil {
 		t.Fatal(err)
 	}
-	p.until(t, "bad key refused", 60*time.Second, tt, func() bool { return a.cv.qs.busy == "" && a.cv.qs.err != "" })
+	until("bad key refused", 60*time.Second, func() bool { return a.cv.qs.busy == "" && a.cv.qs.err != "" })
 	settle(300 * time.Millisecond)
 	shot(t, tt, "qs-5-key-refused")
 	if ps, err := a.client.Providers(a.ctx); err != nil || len(ps) != 0 {
@@ -124,7 +152,7 @@ func TestE2EQuickSetup(t *testing.T) {
 	if err := tt.Click("Use"); err != nil {
 		t.Fatal(err)
 	}
-	p.until(t, "connected", 30*time.Second, tt, func() bool { return len(a.models) > 0 && !a.cv.provNone })
+	until("connected", 30*time.Second, func() bool { return len(a.models) > 0 && !a.cv.provNone })
 	if a.defaultModel != "magpie:fake-1" {
 		t.Fatalf("default model %q, want magpie:fake-1", a.defaultModel)
 	}
@@ -136,7 +164,7 @@ func TestE2EQuickSetup(t *testing.T) {
 
 	// And the first message gets an answer.
 	a.send("hello")
-	p.until(t, "reply", 30*time.Second, tt, func() bool {
+	until("reply", 30*time.Second, func() bool {
 		ts := a.states[a.current]
 		if a.current == "" || ts == nil || ts.data == nil || len(ts.data.Messages) < 2 {
 			return false

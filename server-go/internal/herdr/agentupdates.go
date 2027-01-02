@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/lazyre"
+	"github.com/yetone/alma/server-go/internal/usershell"
 )
 
 // The coding agents on this computer, their versions, and updating them
@@ -50,6 +51,7 @@ var agentUpdates = []agentUpdate{
 	{Kind: "agy", Args: []string{"update"}, Latest: agyManifest},
 	{Kind: "grok", Args: []string{"update"}, Latest: npm("@xai-official/grok")},
 	{Kind: "codebuddy", Args: []string{"update"}, Latest: npm("@tencent-ai/codebuddy-code")},
+	{Kind: "dim", Args: []string{"update"}, Latest: npm("dimcode-alpha")},
 }
 
 const agyManifest = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/%s_%s.json"
@@ -68,7 +70,7 @@ func agentUpdateOf(kind string) *agentUpdate {
 var agentNames = map[string]string{
 	"claude": "Claude Code", "codex": "Codex", "pi": "pi", "omp": "omp", "amp": "Amp",
 	"opencode": "OpenCode", "devin": "Devin", "hermes": "Hermes", "agy": "Antigravity", "grok": "Grok Build",
-	"codebuddy": "CodeBuddy Code",
+	"codebuddy": "CodeBuddy Code", "dim": "Dim",
 }
 
 var versionRe = lazyre.New(`\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.\-]+)?`)
@@ -381,6 +383,17 @@ func (u *AgentUpdates) readVersion(ctx context.Context, env []string, kind strin
 
 // file is the CLI's file on the login shell's PATH.
 func (u *AgentUpdates) file(env []string, kind string) string {
+	if f := u.onPath(env, AgentProgram(kind)); f != "" {
+		return f
+	}
+	if kind == "agy" && u.o.AgyPath != "" && executable(u.o.AgyPath, u.o.GOOS) {
+		return u.o.AgyPath
+	}
+	return ""
+}
+
+// onPath is a program's file on env's PATH, "" for none.
+func (u *AgentUpdates) onPath(env []string, program string) string {
 	delim, exts := ":", []string{""}
 	if u.o.GOOS == "windows" {
 		delim, exts = ";", []string{".exe", ".cmd", ".bat"}
@@ -396,13 +409,10 @@ func (u *AgentUpdates) file(env []string, kind string) string {
 			continue
 		}
 		for _, e := range exts {
-			if f := filepath.Join(d, kind+e); executable(f, u.o.GOOS) {
+			if f := filepath.Join(d, program+e); executable(f, u.o.GOOS) {
 				return f
 			}
 		}
-	}
-	if kind == "agy" && u.o.AgyPath != "" && executable(u.o.AgyPath, u.o.GOOS) {
-		return u.o.AgyPath
 	}
 	return ""
 }
@@ -486,14 +496,15 @@ func (u *AgentUpdates) update(kind string) (agentJob, string) {
 	defer cancel()
 	env := u.o.Env(ctx)
 	log := NewLogTail(0)
-	log.Push("$ " + kind + " " + strings.Join(up.Args, " "))
 	failed := func(message string) (agentJob, string) {
 		text := log.Text()
 		return agentJob{phase: "failed", err: message, code: ClassifyFailure(text), log: text}, ""
 	}
+	own := "$ " + AgentProgram(kind) + " " + strings.Join(up.Args, " ")
 	file := u.file(env, kind)
 	if file == "" {
-		log.Push(kind + ": command not found")
+		log.Push(own)
+		log.Push(AgentProgram(kind) + ": command not found")
 		return failed("command not found")
 	}
 	// npm, curl and the updaters inside the CLIs read a proxy only here.
@@ -502,7 +513,21 @@ func (u *AgentUpdates) update(kind string) (agentJob, string) {
 		page = u.agyPage()
 	}
 	env = withProxyEnv(env, installProxy(ctx, page))
-	err := u.o.Run(ctx, env, file, up.Args, func(s string) { log.Write("out", s) })
+	var err error
+	old, prefix := false, ""
+	if kind == "opencode" {
+		old, prefix = opencodeOld(file, u.o.GOOS)
+	}
+	if old {
+		npm := u.onPath(env, "npm")
+		if prefix == "" || npm == "" {
+			return failed(opencodeMoved)
+		}
+		err = u.moveOpencode(ctx, env, npm, prefix, log)
+	} else {
+		log.Push(own)
+		err = u.o.Run(ctx, env, file, up.Args, func(s string) { log.Write("out", s) })
+	}
 	if err != nil {
 		text := log.Text()
 		message := LastMeaningfulLine(text)
@@ -537,10 +562,7 @@ func LoginEnv(goos, home string, base func() []string, more func() string, ttl t
 		if goos != "windows" {
 			shell := envValue(env, "SHELL")
 			if shell == "" {
-				shell = "/bin/bash"
-				if goos == "darwin" {
-					shell = "/bin/zsh"
-				}
+				shell = usershell.Login("")
 			}
 			sctx, cancel := context.WithTimeout(ctx, shellProbeTimeout)
 			out := runProbe(sctx, shell, []string{"-ilc", "echo " + loginEnvMark + "; /usr/bin/env -0"}, home, envWith(env, "TERM", "dumb"))

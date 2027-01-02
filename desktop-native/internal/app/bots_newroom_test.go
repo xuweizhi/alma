@@ -203,7 +203,7 @@ func TestBotsNewRoomAutoTitle(t *testing.T) {
 	}
 }
 
-// Bots' + opens New room under its header: a name and the bots, nothing
+// Bots' + offers a bot or a room; New room opens under its header: a name and the bots, nothing
 // else. Picking bots names it; Create room makes the room, opens its conversation and lists it under Rooms.
 func TestSidebarNewRoomCreate(t *testing.T) {
 	prev := i18n.Language()
@@ -215,8 +215,12 @@ func TestSidebarNewRoomCreate(t *testing.T) {
 	if !ok {
 		t.Fatalf("no Bots header: %v", tt.Texts())
 	}
-	if err := tt.Click("New room"); err != nil {
+	if err := tt.Click("New bot or room"); err != nil {
 		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.ChooseMenuItem("New room…"); err != nil {
+		t.Fatalf("%v (menu %v)", err, tt.Menu())
 	}
 	for i := 0; i < 20; i++ {
 		tt.Advance(16 * time.Millisecond)

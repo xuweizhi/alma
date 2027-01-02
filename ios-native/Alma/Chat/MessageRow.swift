@@ -97,6 +97,26 @@ extension ChatMessage {
         }
     }
 
+    /// A row nobody is meant to read: the model's own context, the Mac's
+    /// reminders to her, a reply with nothing to say.
+    var isMachineRow: Bool {
+        if role == .system || metadata.isCompactionSummary || metadata.isCompactionIndicator { return true }
+        if isHiddenRepeat || isSilentReply { return true }
+        if role == .user, metadata.raw["personalNudge"]?.bool == true { return true }
+        // Startup recovery's envelope (RecoveryMessage.swift) is the model's,
+        // not something the user said: the "[System: The app was restarted…"
+        // text drew as the user's own bubble in a bot DM (yetone, 12-22).
+        return isRecoveryInjected
+    }
+
+    /// A failure ended this reply and the person didn't: what it says may be
+    /// half of it, or nothing but its steps. A `genfail-` row is the error
+    /// itself, so it needs no second word. Same rule as the desktop's
+    /// msgWasCut (msg_interrupted.go).
+    var wasCut: Bool {
+        role == .assistant && metadata.turnEndReason == "error" && metadata.raw["stopped"]?.bool != true && !id.hasPrefix("genfail-")
+    }
+
     /// Posted in one piece by the personal agent, not streamed by a turn.
     var isPostedWhole: Bool { role == .assistant && metadata.raw["personal"] != nil }
 
@@ -461,7 +481,7 @@ private struct UserRow: View {
                     RemoteImage(url: p.url, maxHeight: 220, parts: p.parts)
                 }
                 ForEach(files.filter { !($0.mediaType ?? "").hasPrefix("image/") }) { p in
-                    ChatFilePart(part: p)
+                    ChatFilePart(part: p, look: .chip)
                 }
                 if let quote = parsed.quote {
                     QuoteCard(quote: quote)
@@ -675,10 +695,10 @@ struct MentionWords: View {
         }
         if skillCount > 0 && skillCount <= 60 {
             skillText
-                .citeMarkable { String(attributed.characters) }
+                .citeMarkable(held: .lines) { String(attributed.characters) }
         } else {
             Text(attributed)
-                .citeMarkable { String(attributed.characters) }
+                .citeMarkable(held: .lines) { String(attributed.characters) }
         }
     }
 
@@ -965,39 +985,72 @@ private struct QuoteCard: View {
     }
 }
 
-/// A document the user sent along: icon, name, and what kind of thing it is.
-/// Also a file an agent sent (AgentSentFiles.swift), the icon a spinner
-/// while it comes over.
+/// A document the user sent along, on their side of the chat: icon and
+/// name, as wide as they are, on a surface as their words are. The icon is
+/// a spinner while the file comes over.
 struct FileChip: View {
     let name: String
     let mediaType: String
     var loading = false
-    /// The line under the name; the file's kind when there's none.
-    var detail: String? = nil
-    var symbol: String? = nil
+    /// How a download goes, after the name.
+    var note: String? = nil
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol ?? FileKind.of(name: name, isDirectory: false).symbol)
-                .font(.body)
-                .foregroundStyle(Theme.accent)
-                .opacity(loading ? 0 : 1)
-                .overlay { if loading { Spinner(size: .small) } }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                Text(detail ?? Self.kindLabel(name: name, mediaType: mediaType)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        FileWords(name: name, mediaType: mediaType, loading: loading, note: note)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(Theme.Surface.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .frame(maxWidth: 300, alignment: .trailing)
+    }
+}
+
+/// A file's icon and name in a line, on whatever it stands on.
+struct FileWords: View {
+    let name: String
+    let mediaType: String
+    var loading = false
+    var note: String? = nil
+    var ink = Theme.Text.primary
+    var muted = Theme.Text.secondary
+    @ScaledMetric(relativeTo: .subheadline) private var side = ReplyRow.mark
+    @Environment(\.dynamicTypeSize) private var type
+
+    var body: some View {
+        // At the largest text sizes the note left no room for the name.
+        let words = type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 10))
+        HStack(spacing: 10) {
+            SentFileMark(name: name, loading: loading, tint: muted).frame(width: side, height: side)
+            words {
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let more = note ?? kind {
+                    Text(more).font(.footnote.monospacedDigit()).foregroundStyle(muted).lineLimit(1).fixedSize()
+                }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: 240, alignment: .leading)
-        .background(Theme.Surface.code, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
     }
 
-    static func kindLabel(name: String, mediaType: String) -> String {
-        let ext = (name as NSString).pathExtension.uppercased()
-        if !ext.isEmpty { return ext }
-        return mediaType.split(separator: "/").last.map(String.init)?.uppercased() ?? String(localized: "File")
+    /// What kind of file it is, where its name doesn't end in it.
+    private var kind: String? {
+        guard (name as NSString).pathExtension.isEmpty else { return nil }
+        return mediaType.split(separator: "/").last.map { $0.uppercased() }
+    }
+}
+
+/// A file's icon, a spinner in its place while the file comes over.
+struct SentFileMark: View {
+    let name: String
+    var loading = false
+    var tint = Theme.Text.secondary
+
+    var body: some View {
+        ReplySymbol(FileKind.of(name: name, isDirectory: false).symbol)
+            .foregroundStyle(tint)
+            .opacity(loading ? 0 : 1)
+            .overlay { if loading { Spinner(size: .mini, tint: tint) } }
     }
 }
 
@@ -1299,9 +1352,7 @@ private struct AssistantRow: View {
         if let made {
             PersonalRoutineCard(made: made)
         }
-        ForEach(chats) { chat in
-            PersonalHerdrCard(made: chat)
-        }
+        HerdrChatRows(chats: chats)
         sessionChips
         if let notice, notice.hasBar, !streaming {
             PersonalNoticeBar(notice: notice)
@@ -1405,13 +1456,11 @@ private struct AssistantRow: View {
                 ThinkingIndicator()
             }
             // A chat Alma handed work to in herdr (or showed) ends the turn
-            // as its card, here as in the personal conversation and on the
+            // as its row, here as in the personal conversation and on the
             // desktop: the line in the tool output is all that says which
             // chat "this one" is (Discord: 阿肥).
             if !streaming {
-                ForEach(HerdrChatMade.find(in: message.parts)) { chat in
-                    PersonalHerdrCard(made: chat)
-                }
+                HerdrChatRows(chats: HerdrChatMade.find(in: message.parts))
             }
             sessionChips
             if let notice, notice.hasBar, !streaming {
@@ -1658,7 +1707,7 @@ struct ReplyMenuItem: View {
 struct QuoteMenuItem: View {
     let open: () -> Void
     var body: some View {
-        Button(action: open) { Label("Quote…", systemImage: "text.quote") }
+        Button { HeldPassage.shared.find(then: open) } label: { Label("Quote…", systemImage: "text.quote") }
     }
 }
 
@@ -1764,7 +1813,7 @@ struct MessageMenu: View {
             Haptics.impact(.light)
         } label: { Label("Copy", systemImage: "doc.on.doc") }
         if let onSelect, !text.isEmpty {
-            Button(action: onSelect) { Label("Select Text", systemImage: "character.cursor.ibeam") }
+            Button { HeldPassage.shared.find(then: onSelect) } label: { Label("Select Text", systemImage: "character.cursor.ibeam") }
         }
         ShareLink(item: text) { Label("Share", systemImage: "square.and.arrow.up") }
         // Chat/LiveTranslate.swift: every agent reply, not just this one.
@@ -1805,6 +1854,7 @@ struct MessagePreview: View {
                 }
             }
             .background(fill)
+            .environment(\.isLifted, true)
     }
 
     @ViewBuilder
@@ -1830,8 +1880,9 @@ struct MessagePreview: View {
     }
 }
 
-/// The message as plain selectable text: drag the handles to copy any part,
-/// or quote it: the composer replies to the message with just that passage.
+/// The message as plain selectable text: drag the handles, then Copy the
+/// passage under the text, or quote it: the composer replies to the message
+/// with just that passage.
 struct SelectTextSheet: View {
     let text: String
     /// Reply to the message quoting the selected passage; nil where the
@@ -1846,6 +1897,22 @@ struct SelectTextSheet: View {
         NavigationStack {
             SelectableText(text: text, selection: $selection, onQuote: onQuote.map { q in { q($0); dismiss() } },
                            onAskSide: onAskSide.map { q in { q($0); dismiss() } })
+                .ignoresSafeArea(.container, edges: .bottom)
+                .overlay(alignment: .bottom) {
+                    PassageBar(selected: !selection.text.isEmpty, copy: {
+                        UIPasteboard.general.string = selection.exact(in: SelectableText.styled(text).string)
+                        Haptics.impact(.light)
+                        dismiss()
+                    }, quote: onQuote.map { quote in {
+                        Haptics.selection()
+                        quote(selection)
+                        dismiss()
+                    } }, askSide: onAskSide.map { ask in {
+                        Haptics.selection()
+                        ask(selection)
+                        dismiss()
+                    } })
+                }
                 .background(Theme.Surface.background)
                 .navigationTitle("Select Text")
                 .navigationBarTitleDisplayMode(.inline)
@@ -1860,45 +1927,81 @@ struct SelectTextSheet: View {
                             dismiss()
                         }
                     }
-                    if let onQuote {
-                        ToolbarItem(placement: .bottomBar) {
-                            Button {
-                                Haptics.selection()
-                                onQuote(selection)
-                                dismiss()
-                            } label: {
-                                // A Label collapses to its icon in a bottom bar.
-                                HStack(spacing: 6) {
-                                    Image(systemName: "text.quote")
-                                    // Beside Ask in Side Chat there is room for the short one:
-                                    // with the long one the bar folds into a "…".
-                                    Text(selection.text.isEmpty ? "Select a passage to quote" : onAskSide == nil ? "Quote Selection" : "Quote")
-                                }
-                                .padding(.horizontal, 8)
-                            }
-                            .disabled(selection.text.isEmpty)
-                        }
-                    }
-                    if let onAskSide, !selection.text.isEmpty {
-                        ToolbarItem(placement: .bottomBar) {
-                            Button {
-                                Haptics.selection()
-                                onAskSide(selection)
-                                dismiss()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "plus.bubble")
-                                    Text("Ask in Side Chat")
-                                }
-                                .padding(.horizontal, 8)
-                            }
-                            .accessibilityIdentifier("askInSideChat")
-                        }
-                    }
                 }
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+/// What to do with the selected passage, under the text. Copy comes first,
+/// as the most common: it was only in the menu over the selection, behind
+/// our own two. Not a toolbar, whose bottom bar folds the third action into
+/// a "…" on every iPhone: the icons go first, where three don't fit.
+struct PassageBar: View {
+    let selected: Bool
+    let copy: () -> Void
+    let quote: (() -> Void)?
+    let askSide: (() -> Void)?
+    @Namespace private var glass
+
+    /// Kept clear at the end of the text, so its last line scrolls out from
+    /// under the bar.
+    static let room: CGFloat = 60
+
+    var body: some View {
+        Group {
+            if selected {
+                ViewThatFits(in: .horizontal) {
+                    actions(icons: true)
+                    actions(icons: false)
+                    ScrollView(.horizontal) { actions(icons: false) }.scrollIndicators(.hidden)
+                }
+            } else if quote != nil {
+                piece("hint") {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.quote")
+                        Text("Select a passage to quote")
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func actions(icons: Bool) -> some View {
+        HStack(spacing: 8) {
+            action("Copy", "doc.on.doc", icons, id: "copySelection", copy)
+            if let quote { action("Quote", "text.quote", icons, id: "quoteSelection", quote) }
+            if let askSide { action("Ask in Side Chat", "plus.bubble", icons, id: "askInSideChat", askSide) }
+        }
+        .composerGlassContainer(spacing: 4)
+    }
+
+    private func action(_ title: LocalizedStringKey, _ symbol: String, _ icon: Bool, id: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            piece(id) {
+                HStack(spacing: 6) {
+                    if icon { Image(systemName: symbol) }
+                    Text(title)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
+    private func piece(_ id: String, @ViewBuilder _ words: () -> some View) -> some View {
+        words()
+            .font(.body)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Capsule())
+            .composerGlassPiece(Capsule(), id: id, in: glass, interactive: id != "hint")
     }
 }
 
@@ -1908,6 +2011,47 @@ struct SelectTextSheet: View {
 struct QuotedSelection: Equatable {
     var text = ""
     var range: NSRange?
+
+    /// The passage letter for letter, out of the text shown: `text` is
+    /// trimmed for a quote, and a copied line of code keeps its indent.
+    func exact(in shown: String) -> String {
+        guard let range, NSMaxRange(range) <= (shown as NSString).length else { return text }
+        return (shown as NSString).substring(with: range)
+    }
+}
+
+extension UIMenu {
+    /// The menu over a passage: the system's Copy first, then what the page
+    /// does with a passage, then the rest of the system's (Look Up,
+    /// Translate…). With the page's own in front, Copy was a page further.
+    static func overSelection(own: [UIMenuElement], system: [UIMenuElement]) -> UIMenu {
+        func edits(_ e: UIMenuElement) -> Bool { (e as? UIMenu)?.identifier == .standardEdit }
+        return UIMenu(children: system.filter(edits) + own + system.filter { !edits($0) })
+    }
+}
+
+/// Opens at the passage that was held, already selected.
+final class PassageTextView: UITextView {
+    var held: NSRange? { didSet { setNeedsLayout() } }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let held, window != nil, bounds.height > 0 else { return }
+        self.held = nil
+        // A selection shows only in the view that has the keyboard's ear;
+        // not editable, it brings no keyboard up.
+        becomeFirstResponder()
+        selectedRange = held
+        guard let start = position(from: beginningOfDocument, offset: held.location),
+              let end = position(from: start, offset: held.length), let range = textRange(from: start, to: end) else { return }
+        // A third of the way down, so what comes before it is in sight too;
+        // a passage near the top stays where it is.
+        let top = firstRect(for: range).minY
+        guard top.isFinite, top > bounds.height * 0.6 else { return }
+        let least = -adjustedContentInset.top
+        let most = max(least, contentSize.height + adjustedContentInset.bottom - bounds.height)
+        setContentOffset(CGPoint(x: 0, y: min(max(contentOffset.y + top - bounds.height / 3, least), most)), animated: false)
+    }
 }
 
 struct SelectableText: UIViewRepresentable {
@@ -1917,7 +2061,7 @@ struct SelectableText: UIViewRepresentable {
     var onAskSide: ((QuotedSelection) -> Void)?
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = PassageTextView()
         view.isEditable = false
         view.isSelectable = true
         view.backgroundColor = .clear
@@ -1927,7 +2071,7 @@ struct SelectableText: UIViewRepresentable {
         // Distinct blue selection highlight instead of inheriting the app's
         // low-contrast monochrome AccentColor.
         view.tintColor = .systemBlue
-        view.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 32, right: 16)
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 16, bottom: 32 + PassageBar.room, right: 16)
         view.textContainer.lineFragmentPadding = 0
         view.alwaysBounceVertical = true
         view.dataDetectorTypes = [.link]
@@ -1938,8 +2082,10 @@ struct SelectableText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
         guard context.coordinator.shown != text else { return }
+        let first = context.coordinator.shown == nil
         context.coordinator.shown = text
         view.attributedText = Self.styled(text)
+        if first { (view as? PassageTextView)?.held = HeldPassage.shared.take(in: view.attributedText.string) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -1960,7 +2106,7 @@ struct SelectableText: UIViewRepresentable {
             if s != parent.selection { parent.selection = s }
         }
 
-        /// "Quote" first in the menu over a selection, next to Copy.
+        /// "Quote" in the menu over a selection, next to Copy.
         func textView(_ view: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
             guard range.length > 0 else { return nil }
             func act(_ title: String, _ symbol: String, _ then: @escaping (QuotedSelection) -> Void) -> UIAction {
@@ -1974,7 +2120,7 @@ struct SelectableText: UIViewRepresentable {
             }
             let own = [parent.onQuote.map { act(String(localized: "Quote"), "text.quote", $0) },
                        parent.onAskSide.map { act(String(localized: "Ask in Side Chat"), "plus.bubble", $0) }].compactMap { $0 }
-            return own.isEmpty ? nil : UIMenu(children: own + suggestedActions)
+            return own.isEmpty ? nil : .overSelection(own: own, system: suggestedActions)
         }
     }
 
@@ -2133,9 +2279,7 @@ struct ReasoningRow: View {
             .zIndex(1)
             if expanded {
                 // Flows in at an even pace, as in the activity rail.
-                Reveal(text: Self.joined(parts.map(\.text)), streaming: streaming, fromStart: false) { shown, live, tail in
-                    LiveThinking(text: shown, live: live, tail: tail)
-                }
+                FlowingThinking(text: Self.joined(parts.map(\.text)), streaming: streaming)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) { Rectangle().fill(Theme.Surface.separator).frame(width: 2) }
             }

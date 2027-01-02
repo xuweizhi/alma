@@ -93,7 +93,6 @@ func (a *App) botRoomBanner(c *ui.Context, p *theme.Palette, ts *threadState) {
 			}
 		})
 	})
-	a.botRoomCreateDialog(c, p, room)
 }
 
 // botRoomPausedText is why the room stands still, "" while it does not.
@@ -463,7 +462,7 @@ func (a *App) botRoomMembersPopover(c *ui.Context, p *theme.Palette, room *api.B
 				})
 				if b.Clicked() {
 					a.bots.roomMemberAddOpen = ""
-					a.botRoomCreateOpen(tid)
+					a.bots.create.begin(tid)
 				}
 			})
 		})

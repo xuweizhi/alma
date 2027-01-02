@@ -16,13 +16,14 @@ import (
 // Seq, and an activity's maps are replaced, never written, when it changes
 // (herdr/activity.go), so the same store, Seq and maps are the same list.
 type hdsConvMemo struct {
-	ent  [4]hdsConvEnt
+	ent  [6]hdsConvEnt // whole and as listed (hdsHere), of all and of one project
 	next int
 }
 
 type hdsConvEnt struct {
 	store       *herdr.Store
 	seq         uint64
+	here        *hdsHereView
 	times, seen map[string]int64
 	done        map[string]int64 // State.DoneTabs: replaced, never written, as well
 	base        int64
@@ -55,14 +56,14 @@ func (m *hdsConvMemo) at(sel hdsSel, act *herdr.ActivityState, pid string) *hdsC
 	}
 	for i := range m.ent {
 		e := &m.ent[i]
-		if e.store == sel.Store && e.seq == sel.State.Seq && e.pid == pid && e.base == act.Baseline &&
+		if e.store == sel.Store && e.seq == sel.State.Seq && e.here == sel.here && e.pid == pid && e.base == act.Baseline &&
 			sameMap(e.times, act.Times) && sameMap(e.seen, act.Seen) && sameMap(e.done, sel.State.DoneTabs) {
 			return e
 		}
 	}
 	e := &m.ent[m.next]
 	m.next = (m.next + 1) % len(m.ent)
-	*e = hdsConvEnt{store: sel.Store, seq: sel.State.Seq, times: act.Times, seen: act.Seen, done: sel.State.DoneTabs, base: act.Baseline, pid: pid,
+	*e = hdsConvEnt{store: sel.Store, seq: sel.State.Seq, here: sel.here, times: act.Times, seen: act.Seen, done: sel.State.DoneTabs, base: act.Baseline, pid: pid,
 		list: slices.Clip(herdr.Conversations(sel.State.Snapshot, act, pid))}
 	if len(e.done) > 0 {
 		for i := range e.list {

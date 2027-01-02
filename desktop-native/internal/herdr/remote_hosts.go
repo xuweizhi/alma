@@ -12,15 +12,19 @@ package herdr
 //	/api/herdr-remote/<token>/<host>/screen              that screen as a web page
 //	/api/herdr-remote/<token>/<host>/api/simulators      its simulators
 //	/api/herdr-remote/<token>/<host>/ws/simulator/<id>   one simulator
+//	/api/page-file/<mac>/<host>/api/...                  one file, to read (PageURL)
 //
 // The token is made per launch and never leaves the process; only herdr's
-// paths, the screen and the simulators are forwarded. Electron serves these
+// paths, the screen and the simulators are forwarded. What a page or a
+// browser is given is a PageURL, which has no token in it. Electron serves these
 // from its API server; the native app's server is the Node sidecar, so the
 // proxy listens on 127.0.0.1 here.
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	_ "embed"
@@ -49,6 +53,10 @@ const RemotePrefix = "/api/herdr-remote/"
 // workspaces, files, artifacts…): the remote Chat drives that computer's
 // Alma as this window drives its own. Same per-launch token as herdr's.
 const ChatPrefix = "/api/alma-remote/"
+
+// PagePrefix is the one address of a computer's API a page may have
+// (PageURL): `<mac>/<host><path>`, the mac made over what follows it.
+const PagePrefix = "/api/page-file/"
 
 const (
 	rmtLogMax   = 512 * 1024
@@ -95,8 +103,9 @@ type RemoteHostsConfig struct {
 
 // RemoteHosts implements Remote over real tunnels.
 type RemoteHosts struct {
-	cfg   RemoteHostsConfig
-	token string
+	cfg     RemoteHostsConfig
+	token   string
+	pageKey []byte // signs the addresses PageURL gives
 
 	mu       sync.Mutex
 	tunnels  map[string]*RemoteTunnel
@@ -113,8 +122,9 @@ type RemoteHosts struct {
 
 // NewRemoteHosts returns the manager; the proxy starts on first use.
 func NewRemoteHosts(cfg RemoteHostsConfig) *RemoteHosts {
-	b := make([]byte, 24)
+	b, pageKey := make([]byte, 24), make([]byte, 32)
 	_, _ = rand.Read(b)
+	_, _ = rand.Read(pageKey)
 	if cfg.Network == nil {
 		cfg.Network = RemoteCurrentNetwork
 	}
@@ -124,7 +134,7 @@ func NewRemoteHosts(cfg RemoteHostsConfig) *RemoteHosts {
 			cfg.Why = RemoteProbeDiagnose
 		}
 	}
-	return &RemoteHosts{cfg: cfg, token: rmtB64(b), tunnels: map[string]*RemoteTunnel{}}
+	return &RemoteHosts{cfg: cfg, token: rmtB64(b), pageKey: pageKey, tunnels: map[string]*RemoteTunnel{}}
 }
 
 // Reroute is Settings → Network's roads changing: each tunnel on a road
@@ -745,14 +755,12 @@ func (m *RemoteHosts) ParsePath(pathAndQuery string) (host, rest string, ok bool
 		return "", "", false
 	}
 	rest = g[3]
-	pathname, _, _ := strings.Cut(rest, "?")
-	// Decoded and normalised the way the host's router will see it.
-	decoded, err := url.PathUnescape(pathname)
-	if err != nil || strings.Contains(decoded, "..") || strings.Contains(decoded, `\`) {
+	decoded, ok := rmtDecodePath(rest)
+	if !ok {
 		return "", "", false
 	}
 	if chat {
-		if rmtChatAllowRE.MatchString(decoded) && !rmtChatDenyRE.MatchString(decoded) {
+		if rmtChatAllows(decoded) {
 			return g[2], rest, true
 		}
 		return "", "", false
@@ -763,6 +771,61 @@ func (m *RemoteHosts) ParsePath(pathAndQuery string) (host, rest string, ok bool
 		}
 	}
 	return "", "", false
+}
+
+// rmtDecodePath is rest's path, decoded and normalised the way the host's
+// router will see it.
+func rmtDecodePath(rest string) (string, bool) {
+	pathname, _, _ := strings.Cut(rest, "?")
+	decoded, err := url.PathUnescape(pathname)
+	if err != nil || strings.Contains(decoded, "..") || strings.Contains(decoded, `\`) {
+		return "", false
+	}
+	return decoded, true
+}
+
+func rmtChatAllows(decoded string) bool {
+	return rmtChatAllowRE.MatchString(decoded) && !rmtChatDenyRE.MatchString(decoded)
+}
+
+// PageURL is u as a page or a browser may have it. A page an agent wrote
+// runs its own scripts, and a browser shows a page its address: the token
+// in u (ChatPrefix) would give either one that computer's whole API. This
+// address reads the one file u names and nothing else, and is the same each
+// time, so that a page written with it is too. Any other u comes back as
+// it is.
+func (m *RemoteHosts) PageURL(u string) string {
+	m.mu.Lock()
+	base := m.base
+	m.mu.Unlock()
+	rest, ok := strings.CutPrefix(u, base+ChatPrefix+m.token+"/")
+	if base == "" || !ok {
+		return u
+	}
+	rest, _, _ = strings.Cut(rest, "#")
+	return base + PagePrefix + m.pageMAC(rest) + "/" + rest
+}
+
+func (m *RemoteHosts) pageMAC(rest string) string {
+	h := hmac.New(sha256.New, m.pageKey)
+	h.Write([]byte(rest))
+	return rmtB64(h.Sum(nil))
+}
+
+// parsePagePath is ParsePath for an address PageURL gave.
+func (m *RemoteHosts) parsePagePath(pathAndQuery string) (host, rest string, ok bool) {
+	signed, ok := strings.CutPrefix(pathAndQuery, PagePrefix)
+	if !ok {
+		return "", "", false
+	}
+	g := rmtPathRE.FindStringSubmatch(signed)
+	if g == nil || !hmac.Equal([]byte(g[1]), []byte(m.pageMAC(g[2]+g[3]))) {
+		return "", "", false
+	}
+	if decoded, ok := rmtDecodePath(g[3]); !ok || !rmtChatAllows(decoded) {
+		return "", "", false
+	}
+	return g[2], g[3], true
 }
 
 var rmtHopHeaders = map[string]bool{
@@ -885,6 +948,9 @@ func (m *RemoteHosts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, rest, ok := m.ParsePath(full)
+	if !ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		host, rest, ok = m.parsePagePath(full)
+	}
 	if !ok {
 		rmtJSONError(w, 404, "not_found", "unknown remote path")
 		return

@@ -55,6 +55,7 @@ type window struct {
 	// kept in windowWillResize:toSize:; 0 for none.
 	aspect      float64
 	aspectExtra platform.Size
+	aspectDrag  aspectDrag
 
 	b        *Backend
 	h        platform.WindowHandler
@@ -856,20 +857,20 @@ func (w *window) SetAspectRatio(ratio float64, extra platform.Size) {
 	w.aspect, w.aspectExtra = max(ratio, 0), extra
 }
 
-// sizeToAspect reshapes the frame size a resize asks for: the side that
-// moved more stays, the other follows the ratio of the content less the
-// frame and the extra.
+// sizeToAspect reshapes the frame size a resize asks for (aspect.go).
 func (w *window) sizeToAspect(size NSSize) NSSize {
 	frame := msgRect(w.win, sel("frame"))
 	content := msgRectToRect(w.win, sel("contentRectForFrameRect:"), frame)
-	exW := frame.Size.Width - content.Size.Width + float64(w.aspectExtra.Width)
-	exH := frame.Size.Height - content.Size.Height + float64(w.aspectExtra.Height)
-	if math.Abs(size.Width-frame.Size.Width) >= math.Abs(size.Height-frame.Size.Height) {
-		size.Height = math.Round(math.Max(size.Width-exW, 1)/w.aspect + exH)
-	} else {
-		size.Width = math.Round(math.Max(size.Height-exH, 1)*w.aspect + exW)
+	s := aspectShape{
+		ratio: w.aspect,
+		exW:   frame.Size.Width - content.Size.Width + float64(w.aspectExtra.Width),
+		exH:   frame.Size.Height - content.Size.Height + float64(w.aspectExtra.Height),
+		min:   msgSize(w.win, sel("minSize")),
 	}
-	return size
+	if w.aspectDrag.on {
+		return w.aspectDrag.propose(size, frame.Size, s)
+	}
+	return s.fit(size, frame.Size)
 }
 
 func (w *window) SetMinimumSize(s platform.Size) {
@@ -2492,10 +2493,23 @@ func registerWindowClasses() {
 				}
 				return size
 			}),
+			method("windowWillStartLiveResize:", func(self id, _ objc.SEL, n id) {
+				if w := b().windowFor(self); w != nil {
+					w.aspectDrag.begin(msgRect(w.win, sel("frame")).Size)
+				}
+			}),
+			method("windowDidEndLiveResize:", func(self id, _ objc.SEL, n id) {
+				if w := b().windowFor(self); w != nil {
+					w.aspectDrag.end()
+				}
+			}),
 			method("windowDidResize:", func(self id, _ objc.SEL, n id) {
 				w := b().windowFor(self)
 				if w == nil {
 					return
+				}
+				if w.aspectDrag.on {
+					w.aspectDrag.resized(msgRect(w.win, sel("frame")).Size)
 				}
 				w.layoutTrafficLights()
 				if z := w.IsMaximized(); z != w.maximized {

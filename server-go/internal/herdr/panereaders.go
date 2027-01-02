@@ -27,6 +27,9 @@ type PaneReaders struct {
 	Redecorate func()
 	// RemoteAddress is remoteAddress ("" for this computer's).
 	RemoteAddress func(paneID string) string
+	// RemoteTitle is the title a session has on another computer, "" while
+	// it is unknown (nil: always).
+	RemoteTitle func(paneID, agent, session string) string
 	// ClaudeDirs is claudeConfigDirsNow: the config folders running Claude
 	// Codes use.
 	ClaudeDirs func() []string
@@ -75,6 +78,12 @@ type subagentsSeen struct {
 	checkedAt float64
 	active    bool
 	again     bool
+
+	// The subagents its subagents started: whether some are at work, and
+	// the state of the files (the transcript's time, the folder's) none
+	// were at, nil before the first look.
+	nested     bool
+	nestedNone *[2]float64
 }
 
 type claudePermSeen struct {
@@ -98,6 +107,7 @@ type paneHealthSeen struct {
 	at            float64
 	limit         *UsageLimitInfo
 	disc          *DisconnectedInfo
+	acctErr       *AccountErrorInfo
 	bareShell     bool
 	codexLeftSess string
 	hasScreen     bool
@@ -109,10 +119,13 @@ type paneHealthSeen struct {
 	trMtime       float64
 	trSize        int64
 	trLimit       *UsageLimitInfo
+	trAcctErr     *AccountErrorInfo
 	// asleep: the screen ends at Alma's sleep notice; asleepInfo is the
 	// resume command its agent printed above it (nil for none).
 	asleep     bool
 	asleepInfo *DisconnectedInfo
+	// winShell: the screen ends at PowerShell's or cmd's prompt.
+	winShell bool
 }
 
 // piGoalSeen is an omp or pi pane's goal mode as its transcript last said,
@@ -778,10 +791,7 @@ func (r *PaneReaders) SubagentsRunning(id string, p *jsonx.Object, session any) 
 	}
 	if len(e.pending) == 0 {
 		e.active = false
-		r.mu.Unlock()
-		return false
-	}
-	if fileChanged || now-e.checkedAt >= 2_000 {
+	} else if fileChanged || now-e.checkedAt >= 2_000 {
 		e.checkedAt = now
 		e.active = herdrtranscript.HasLivePendingSubagents(agent, e.file, e.pending, now, herdrtranscript.SubagentCheckOpts{
 			AgyDirs: func() []string { return herdrtranscript.AgyDataDirs(r.home(), r.getenv) },
@@ -802,8 +812,11 @@ func (r *PaneReaders) SubagentsRunning(id string, p *jsonx.Object, session any) 
 			},
 		})
 	}
-	active := e.active
-	again := active && !e.again
+	active, known := e.active, true
+	if !active && agent == herdrtranscript.Claude {
+		active, known = e.nestedAtWork(now)
+	}
+	again := (active || !known) && !e.again
 	if again {
 		e.again = true
 	}
@@ -817,6 +830,57 @@ func (r *PaneReaders) SubagentsRunning(id string, p *jsonx.Object, session any) 
 		})
 	}
 	return active
+}
+
+const (
+	// nestedSettleMS is how long after its files last changed a session is
+	// looked at again before "no nested subagent at work" stands.
+	nestedSettleMS = 5_000
+	// nestedStateWait is how long a pane's state waits for that look when a
+	// turn ends: a chat must not say it is done and take it back.
+	nestedStateWait = 30 * time.Millisecond
+)
+
+// nestedAtWork is whether a subagent that another subagent started still
+// works, after every one the chat itself started reported: Claude Code says
+// such a parent is finished while it waits for them. known=false: to be asked
+// again shortly. A session where nothing moved is not read again.
+func (e *subagentsSeen) nestedAtWork(now float64) (works, known bool) {
+	at, ok := herdrtranscript.SubagentsTime(e.file)
+	if !ok {
+		e.nested = false
+		return false, true
+	}
+	files := [2]float64{e.mtime, float64(at.UnixMilli())}
+	quiet := now - max(files[0], files[1])
+	if !e.nested {
+		if e.nestedNone != nil && *e.nestedNone == files {
+			return false, true
+		}
+		if e.nestedNone == nil && quiet > float64(herdrtranscript.SubagentStale/time.Millisecond) {
+			return false, true
+		}
+	}
+	wait := nestedStateWait
+	if e.nestedNone == nil && !e.nested {
+		wait = 0 // Alma just started: every chat asks at once.
+	}
+	rows, ok := nestedSubagents.Rows(e.file, time.UnixMilli(int64(now)), wait)
+	if !ok {
+		return e.nested, false
+	}
+	e.nested = len(rows) > 0
+	if e.nested {
+		return true, true
+	}
+	if quiet < nestedSettleMS {
+		if e.nestedNone == nil {
+			e.nestedNone = &[2]float64{}
+		}
+		return false, false
+	}
+	e.nestedNone = &files
+	return false, true
 }
 
 // sleepingTitleMS is how long a sleeping chat's title stands before its file
@@ -833,14 +897,20 @@ func spreadOf(id string, within uint32) float64 {
 
 // SessionTitle is sessionTitle: the session's own title from its agent's
 // metadata on disk — agy's conversation_summaries.db / metadata cache, or
-// pi/omp's .jsonl session title — "" when unknown or remote (X: @Orz_C).
+// pi/omp's .jsonl session title — "" when unknown (X: @Orz_C). A session on
+// another computer has its title there (RemoteTitle).
 func (r *PaneReaders) SessionTitle(id string, p *jsonx.Object, session any) string {
 	agent := agentOf(p)
 	if agent != "agy" && agent != "grok" && !herdrtranscript.IsPiAgent(agent) {
 		return ""
 	}
 	if r.remote(id) {
-		return ""
+		// A sleeping one's title came with that computer's list (FarSleep).
+		sess, _ := session.(string)
+		if sess == "" || r.RemoteTitle == nil || p.Val("sleeping") == true {
+			return ""
+		}
+		return r.RemoteTitle(id, agent, sess)
 	}
 	if agent == "agy" {
 		sess, _ := session.(string)
@@ -951,10 +1021,10 @@ func (r *PaneReaders) PaneHealth(id string, p *jsonx.Object) (*UsageLimitInfo, *
 	sleeping := p.Val("sleeping") == true
 	if status == "working" || sleeping {
 		r.mu.Lock()
-		if h := r.health[id]; h != nil && (h.limit != nil || h.disc != nil || h.bareShell || h.hasScreen) {
-			h.limit, h.disc, h.trLimit, h.bareShell = nil, nil, nil, false
+		if h := r.health[id]; h != nil && (h.limit != nil || h.disc != nil || h.acctErr != nil || h.trAcctErr != nil || h.bareShell || h.hasScreen) {
+			h.limit, h.disc, h.acctErr, h.trLimit, h.trAcctErr, h.bareShell = nil, nil, nil, nil, nil, false
 			h.hasScreen, h.screenText, h.screenAgent, h.screenSess = false, "", "", ""
-			h.asleep, h.asleepInfo = false, nil
+			h.asleep, h.asleepInfo, h.winShell = false, nil, false
 		}
 		r.mu.Unlock()
 		return nil, nil
@@ -987,14 +1057,19 @@ func (r *PaneReaders) PaneHealth(id string, p *jsonx.Object) (*UsageLimitInfo, *
 				}
 				r.mu.Unlock()
 				if !cached {
-					found := TranscriptUsageLimit(agent, TailLines(file, 64*1024), nowTime)
+					tailLines := TailLines(file, 64*1024)
+					found := TranscriptUsageLimit(agent, tailLines, nowTime)
+					var foundAcct *AccountErrorInfo
+					if found == nil {
+						foundAcct = TranscriptAccountError(agent, tailLines)
+					}
 					r.mu.Lock()
 					h := r.health[id]
 					if h == nil {
 						h = &paneHealthSeen{}
 						r.health[id] = h
 					}
-					h.trFile, h.trMtime, h.trSize, h.trLimit = file, mt, sz, found
+					h.trFile, h.trMtime, h.trSize, h.trLimit, h.trAcctErr = file, mt, sz, found, foundAcct
 					trLimit = found
 					r.mu.Unlock()
 				}
@@ -1045,10 +1120,14 @@ func (r *PaneReaders) PaneHealth(id string, p *jsonx.Object) (*UsageLimitInfo, *
 				asleepInfo, disc = disc, nil
 			}
 			var lim *UsageLimitInfo
+			var acctErr *AccountErrorInfo
 			if disc == nil && agent != "" {
 				lim = ParseScreenUsageLimit(text, nowT)
+				if lim == nil {
+					acctErr = ParseScreenAccountError(text)
+				}
 			}
-			bareShell := disc == nil && lim == nil && IsBareShellScreen(text)
+			bareShell := disc == nil && lim == nil && acctErr == nil && IsBareShellScreen(text)
 			codexNew := agent == "codex" && sessVal != "" && disc == nil && CodexScreenShowsNewSession(text)
 			r.mu.Lock()
 			cur := r.health[id]
@@ -1056,9 +1135,11 @@ func (r *PaneReaders) PaneHealth(id string, p *jsonx.Object) (*UsageLimitInfo, *
 				cur = &paneHealthSeen{}
 				r.health[id] = cur
 			}
-			changed := !cur.limit.Equal(lim) || !cur.disc.Equal(disc) || cur.bareShell != bareShell || cur.asleep != asleep || !cur.asleepInfo.Equal(asleepInfo)
-			cur.limit, cur.disc, cur.bareShell = lim, disc, bareShell
+			winShell := EndsAtWinShell(text)
+			changed := !cur.limit.Equal(lim) || !cur.disc.Equal(disc) || !cur.acctErr.Equal(acctErr) || cur.bareShell != bareShell || cur.asleep != asleep || !cur.asleepInfo.Equal(asleepInfo) || cur.winShell != winShell
+			cur.limit, cur.disc, cur.acctErr, cur.bareShell = lim, disc, acctErr, bareShell
 			cur.asleep, cur.asleepInfo = asleep, asleepInfo
+			cur.winShell = winShell
 			cur.hasScreen, cur.screenText, cur.screenAgent, cur.screenSess = true, text, agent, sessVal
 			notifyCodexNew := false
 			if codexNew {
@@ -1088,6 +1169,29 @@ func (r *PaneReaders) PaneHealth(id string, p *jsonx.Object) (*UsageLimitInfo, *
 	return screenLimit, nil
 }
 
+// PaneAccountError returns the cached account/authentication error (logged out,
+// banned/suspended, or billing balance exhausted) detected by PaneHealth for
+// pane id, or nil when healthy, working, sleeping, disconnected, or limited.
+func (r *PaneReaders) PaneAccountError(id string, p *jsonx.Object) *AccountErrorInfo {
+	if r == nil || !r.EnableHealth || p == nil || id == "" {
+		return nil
+	}
+	status, _ := p.Val("agent_status").(string)
+	if status == "working" || p.Val("sleeping") == true {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.health[id]
+	if h == nil || h.disc != nil || h.trLimit != nil || h.limit != nil {
+		return nil
+	}
+	if h.trAcctErr != nil {
+		return h.trAcctErr
+	}
+	return h.acctErr
+}
+
 // AsleepScreen is what the pane's last screen read says of Alma's sleep
 // notice: asleep when the screen ends at it, with the agent and session the
 // resume command above it names (nil when none shows). known is false while
@@ -1104,6 +1208,19 @@ func (r *PaneReaders) AsleepScreen(id string) (info *DisconnectedInfo, asleep, k
 		return nil, false, false
 	}
 	return h.asleepInfo, h.asleep, true
+}
+
+// QuitScreen is whether the pane's last screen read ends at a shell, with
+// the agent that held session gone from it: the command its agent leaves to
+// resume that session is right above the prompt, or the prompt is one of
+// Windows' own, which no agent's input box looks like. A Windows shell
+// shows no sleep notice, so this is what tells a stale report of its agent,
+// whose processes go one by one, from a wake (yetone/alma-releases#1150).
+func (r *PaneReaders) QuitScreen(id, session string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h := r.health[id]
+	return h != nil && h.hasScreen && (h.winShell || h.disc != nil && session != "" && h.disc.SessionID == session)
 }
 
 // StaleBlocked reports whether a pane herdr/hc still marks "blocked" is

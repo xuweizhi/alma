@@ -23,8 +23,9 @@ type botMemState struct {
 	asked, loaded, loading bool
 	err                    string
 	data                   api.BotMemory
-	draft                  string // MEMORY.md as edited; data.Memory is the saved text
-	saving                 bool
+	draft                  string // MEMORY.md as edited
+	saved                  string // as it is on disk
+	save                   botSave[string]
 	allNotes               bool
 
 	q, searched string // the search field, and the query its results are for
@@ -61,9 +62,9 @@ func (a *App) botMemLoad(m *botMemState) {
 	}
 	m.loading, m.err = true, ""
 	client, ctx, id := a.client, a.ctx, m.botID
-	go func() {
+	a.botLane("memory/"+id, func() func() {
 		data, err := client.BotMemory(ctx, id)
-		a.update(func() {
+		return func() {
 			m.loading = false
 			if err != nil {
 				m.err = d6ErrText(err)
@@ -71,33 +72,12 @@ func (a *App) botMemLoad(m *botMemState) {
 			}
 			m.err, m.loaded = "", true
 			// An edit in progress stays; an untouched draft follows the file.
-			if m.draft == m.data.Memory {
+			if m.draft == m.saved {
 				m.draft = data.Memory
 			}
-			m.data = *data
-		})
-	}()
-}
-
-func (a *App) botMemSave(m *botMemState) {
-	if m.saving || a.client == nil {
-		return
-	}
-	m.saving = true
-	client, ctx, id, content := a.client, a.ctx, m.botID, m.draft
-	go func() {
-		data, err := client.PutBotMemory(ctx, id, content)
-		a.update(func() {
-			m.saving = false
-			if err != nil {
-				a.showToast(d6ErrText(err))
-				return
-			}
-			m.data = *data
-			m.draft = data.Memory
-			a.showToast(i18n.T("settings.bots.memory.saved", "Saved MEMORY.md"))
-		})
-	}()
+			m.data, m.saved = *data, data.Memory
+		}
+	})
 }
 
 func (a *App) botMemSearch(m *botMemState) {
@@ -276,14 +256,6 @@ func (a *App) botsMemoryText(c *ui.Context, p *theme.Palette, m *botMemState) {
 				ui.Text(c, m.err).FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive)
 			}
 			botsArea(c.Key("mem-md"), p, &m.draft, T("settings.bots.memory.placeholder", "What this bot should always remember…")).Label("MEMORY.md")
-			if m.draft == m.data.Memory {
-				return
-			}
-			ui.Row(c).Justify(ui.End).Children(func() {
-				if sButton(c.Key("mem-save"), p, btnPrimary, T("settings.bots.memory.save", "Save MEMORY.md"), m.saving).Clicked() {
-					a.botMemSave(m)
-				}
-			})
 		})
 	})
 }
@@ -318,33 +290,36 @@ func (a *App) botsMemoryNotes(c *ui.Context, p *theme.Palette, m *botMemState) {
 		return
 	}
 	sAreaRow(c.Key("notes"), p, T("settings.bots.memory.notes", "Daily notes"), "", func() {
-		shown := notes
-		if !m.allNotes && len(shown) > botMemNotesShown {
-			shown = shown[:botMemNotesShown]
-		}
-		ui.Column(c).Margin(0, -sgStep8).Children(func() {
-			for _, n := range shown {
-				it := ui.ButtonBase(c.Key("mem-note-"+n.Date)).FillWidth().Padding(sgStep4, sgStep8).Radius(radiusMd).AlignItems(ui.Center).
-					Justify(ui.SpaceBetween).Gap(sgInlineX).Label(n.Date)
-				if it.Hovered() {
-					it.Background(rowHover(p))
-				}
-				it.Transition(colorFade(hoverDuration))
-				it.Children(func() {
-					ui.Text(c, n.Date).FontSize(textSm).LineHeight(lhSm).TextColor(p.Foreground)
-					ui.Text(c, botMemSize(n.Size)).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground)
-				})
-				if it.Clicked() {
-					a.botMemOpenNote(m, n.Date)
-				}
+		foldPart(c, "all", m.allNotes || len(notes) <= botMemNotesShown, 0, func(whole, _ bool) {
+			shown := notes
+			if !whole {
+				shown = shown[:min(botMemNotesShown, len(shown))]
 			}
-		})
-		if len(shown) < len(notes) {
-			ui.Row(c).Children(func() {
+			ui.Column(c).Margin(0, -sgStep8).Children(func() {
+				for _, n := range shown {
+					it := ui.ButtonBase(c.Key("mem-note-"+n.Date)).FillWidth().Padding(sgStep4, sgStep8).Radius(radiusMd).AlignItems(ui.Center).
+						Justify(ui.SpaceBetween).Gap(sgInlineX).Label(n.Date)
+					if it.Hovered() {
+						it.Background(rowHover(p))
+					}
+					it.Transition(colorFade(hoverDuration))
+					it.Children(func() {
+						ui.Text(c, n.Date).FontSize(textSm).LineHeight(lhSm).TextColor(p.Foreground)
+						ui.Text(c, botMemSize(n.Size)).FontSize(textXs).LineHeight(lhXs).TextColor(p.MutedForeground)
+					})
+					if it.Clicked() {
+						a.botMemOpenNote(m, n.Date)
+					}
+				}
+			})
+			if whole {
+				return
+			}
+			ui.Row(c).Margin(sgStackY, 0, 0, 0).Children(func() {
 				if sButton(c.Key("mem-notes-all"), p, btnGhost, T("settings.bots.memory.showAll", "Show all ({{count}})", "count", len(notes)), false).Clicked() {
 					m.allNotes = true
 				}
 			})
-		}
+		})
 	})
 }

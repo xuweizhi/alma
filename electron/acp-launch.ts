@@ -218,6 +218,16 @@ export const BUILTIN_ACP_AGENTS: Record<string, AcpAgentSetting> = {
         defaultArgs: ['--profile', 'acp'],
         installHint: 'npm install -g @deepseek-ai/dsh',
     },
+    // Tencent's CodeBuddy Code serves ACP itself: `codebuddy --acp` (stdio, ACP
+    // v1). It reads CODEBUDDY_API_KEY, else the sign-in of its own terminal
+    // screen. It moves fast, so npx takes the newest (X: @wsyfree).
+    codebuddy: {
+        packageName: '@tencent-ai/codebuddy-code',
+        npxVersion: 'latest',
+        binName: 'codebuddy',
+        defaultArgs: ['--acp'],
+        installHint: 'npm install -g @tencent-ai/codebuddy-code',
+    },
     // Antigravity CLI (`agy`) — Google's successor to Gemini CLI for personal Google
     // accounts (Gemini CLI's "Sign in with Google" was retired for them in June 2026).
     // Before agy 1.5.1 had its own ACP server (`agy acp`, the preset since 0.4.1462)
@@ -443,6 +453,7 @@ function acpExtraPathDirs(): string[] {
         path.join(home, '.bun', 'bin'),
         path.join(home, '.cargo', 'bin'),
         path.join(home, '.npm-global', 'bin'),
+        path.join(home, '.opencode', 'bin'), // its installer's; the PATH line goes to one shell's file only
     ];
 }
 
@@ -489,6 +500,13 @@ export function acpAuthMethodFor(acpCommand: string | undefined, configured: str
 }
 
 /**
+ * What the app stores as an ACP provider's key when none was typed. It is no
+ * key: handed to the agent it wins over the agent's own sign-in, and every
+ * prompt answers 401.
+ */
+export const NO_ACP_KEY = 'acp-provider';
+
+/**
  * The env an agent reads its own API key from, for a key pasted on the ACP
  * provider itself: Command Code takes COMMAND_CODE_API_KEY over its
  * `cmd login` (Discord: ndemonctur). undefined for an agent without one, or
@@ -496,9 +514,10 @@ export function acpAuthMethodFor(acpCommand: string | undefined, configured: str
  */
 export function acpAgentKeyEnv(acpCommand: string | undefined, apiKey: string | undefined): Record<string, string> | undefined {
     const key = apiKey?.trim();
-    if (!key) return undefined;
+    if (!key || key === NO_ACP_KEY) return undefined;
     if (acpCommand === 'commandcode') return { COMMAND_CODE_API_KEY: key };
     if (acpCommand === 'dsh') return { DEEPSEEK_API_KEY: key };
+    if (acpCommand === 'codebuddy') return { CODEBUDDY_API_KEY: key };
     if (acpCommand === 'cursor-agent' || acpCommand === 'agent') return { CURSOR_API_KEY: key };
     return undefined;
 }

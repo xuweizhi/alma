@@ -145,6 +145,11 @@ func TestPluginChatsOnTheBotsPage(t *testing.T) {
 		map[string]any{"channel": "plugin:qq:qq", "channelName": "QQ", "chat": "1/42", "name": "Reading club", "kind": "group"},
 	}}}
 	sh.a.botsRefresh()
+	for i := 0; i < 400 && !sh.tt.HasText("Mira"); i++ {
+		sh.frames(1)
+	}
+	st := pageState[botsSettingsState](&sh.a.sw, "bots")
+	sh.a.botsShow(st, "mira", "chats")
 	for i := 0; i < 400 && !sh.tt.HasText("Ben"); i++ {
 		sh.frames(1)
 	}

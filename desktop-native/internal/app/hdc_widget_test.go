@@ -3,13 +3,17 @@ package app
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/herdr"
 )
 
@@ -307,5 +311,57 @@ func TestHdcWidgetRoute(t *testing.T) {
 	got = hdcWidgetRoute(hdcWidgetSrc{machine: "gpu box", pane: "p1", path: "/home/x/a&b.html"})
 	if got != "/api/herdr/machine/read?machine=gpu+box&path=%2Fhome%2Fx%2Fa%26b.html" {
 		t.Errorf("machine route %s", got)
+	}
+}
+
+// A page's pictures come from the computer the page is on, by the way the
+// page itself comes, and the page is not told how to reach more of it.
+func TestHdcWidgetPicturesOfAnotherComputer(t *testing.T) {
+	const page = "/Users/me/out/card.html"
+	const in = `<img src="./a b.png"><img src='file:///tmp/c.jpg'><video poster="/Users/me/out/sub/d.webp"></video>` +
+		`<img src="https://cdn.example/x.png"><img src="/Users/me/.ssh/e.png"><img src="../f.png">`
+	srcs := func(html string) (out []string) {
+		for _, m := range hdcAssetAttrRe.FindAllStringSubmatch(html, -1) {
+			out = append(out, m[2]+m[3])
+		}
+		return out
+	}
+	here := &App{client: api.NewClient("http://127.0.0.1:23001")}
+
+	got := srcs(here.hdcRewriteLocalAssets(in, hdcWidgetSrc{machine: "mac2", pane: "hc:mac2/t1", path: page, far: true, cl: here.client}))
+	file := func(p string) string { return hdMachFileURL(here.client, "mac2", p) }
+	want := []string{file("/Users/me/out/a b.png"), file("/tmp/c.jpg"), file("/Users/me/out/sub/d.webp"),
+		"https://cdn.example/x.png", "/Users/me/.ssh/e.png", "../f.png"}
+	if !slices.Equal(got, want) {
+		t.Errorf("a machine's:\n%q\nwant\n%q", got, want)
+	}
+
+	rh := herdr.NewRemoteHosts(herdr.RemoteHostsConfig{})
+	token, _, _, _ := rh.Info()
+	prev := fxRemoteHot.Swap(rh)
+	t.Cleanup(func() { fxRemoteHot.Store(prev) })
+	const host = "0123456789abcdef"
+	cl := api.NewClient(rh.Base() + herdr.ChatPrefix + token + "/" + host)
+	src := hdcWidgetSrc{host: host, pane: "hc:t1", path: page, far: true, cl: cl}
+	html := here.hdcRewriteLocalAssets(in, src)
+	if strings.Contains(html, token) || html != here.hdcRewriteLocalAssets(in, src) {
+		t.Errorf("a paired computer's page has its token, or changes between frames: %s", html)
+	}
+	got = srcs(html)
+	for i, ref := range []string{"/Users/me/out/a b.png", "/tmp/c.jpg", "/Users/me/out/sub/d.webp"} {
+		_, q, _ := strings.Cut(got[i], "?")
+		v, _ := url.ParseQuery(q)
+		if !strings.HasPrefix(got[i], rh.Base()+herdr.PagePrefix) || !strings.Contains(got[i], "/"+host+"/api/cards/herdr/asset?") ||
+			path.Clean(v.Get("ref")) != ref || v.Get("pane") != "hc:t1" || v.Get("path") != page {
+			t.Errorf("a paired computer's %s: %s", ref, got[i])
+		}
+	}
+	src.path = `C:\out\card.html`
+	if h := here.hdcRewriteLocalAssets(`<img src="a.png">`, src); !strings.Contains(h, "ref="+url.QueryEscape(`C:\out\a.png`)) {
+		t.Errorf("a Windows one's: %s", h)
+	}
+	src.cl = nil
+	if h := here.hdcRewriteLocalAssets(in, src); h != in {
+		t.Errorf("with no way there: %s", h)
 	}
 }

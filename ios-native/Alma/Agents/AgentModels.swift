@@ -11,6 +11,9 @@ enum AgentStatus: String, Sendable, Comparable {
 
     init(_ json: JSONValue?) { self = json?.string.flatMap(AgentStatus.init(rawValue:)) ?? .unknown }
 
+    /// A row has a mark or a word for it; an idle agent's says nothing.
+    var shows: Bool { self != .idle && self != .unknown }
+
     /// Lower sorts first: what needs the user comes before what doesn't.
     private var rank: Int {
         switch self {
@@ -370,6 +373,12 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
         return ("\(machineID)|\(terminalID[terminalID.index(after: slash)...])", false)
     }
 
+    /// What the computer listing it calls the one it runs on; nil for its own.
+    var farMachine: String? {
+        guard let terminalID, let slash = terminalID.firstIndex(of: "/") else { return nil }
+        return String(terminalID[..<slash])
+    }
+
     /// Its agent quit mid-turn and nothing runs there now: someone should look.
     var exited: Bool { agent == nil && exitedAgent != nil }
 
@@ -393,7 +402,7 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
 
     /// Whether the pane can be shown as a chat rather than a screen.
     var hasChat: Bool {
-        ((sessionAgent == "claude" || sessionAgent == "codex" || sessionAgent == "agy" || sessionAgent == "opencode" || sessionAgent == "grok" || sessionAgent == "codebuddy") && sessionKind == "id") || (sessionAgent == "pi" && sessionKind != nil)
+        ((sessionAgent == "claude" || sessionAgent == "codex" || sessionAgent == "agy" || sessionAgent == "opencode" || sessionAgent == "grok" || sessionAgent == "codebuddy" || sessionAgent == "dim") && sessionKind == "id") || (sessionAgent == "pi" && sessionKind != nil)
     }
 
     /// Whether the pane opens as a chat: one with a session, or a new one
@@ -401,7 +410,7 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
     /// first message, so its new tab starts with an empty chat to write in.
     /// omp (oh-my-pi) keeps pi's session files, and the Mac reads it as pi.
     var opensInChat: Bool {
-        hasChat || agent == "claude" || agent == "codex" || agent == "pi" || agent == "omp" || agent == "agy" || agent == "opencode" || agent == "grok" || agent == "codebuddy"
+        hasChat || agent == "claude" || agent == "codex" || agent == "pi" || agent == "omp" || agent == "agy" || agent == "opencode" || agent == "grok" || agent == "codebuddy" || agent == "dim"
     }
 
     /// Whether a message is a slash command the chat can't follow: pi,
@@ -443,7 +452,7 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
 
     /// Agents with an interactive per-pane permission tier (ask vs bypass).
     static let permissionModeAgents: Set<String> = [
-        "claude", "codex", "agy", "pi", "omp", "opencode", "gemini", "grok", "devin", "amp", "codebuddy",
+        "claude", "codex", "agy", "pi", "omp", "opencode", "gemini", "grok", "devin", "amp", "codebuddy", "dim",
     ]
 
     /// The supported agent kind whose remembered permission mode applies to this pane.
@@ -485,6 +494,7 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
         case "opencode": "OpenCode"
         case "grok": "Grok"
         case "codebuddy": "CodeBuddy"
+        case "dim": "Dim"
         case "devin": "Devin"
         case "hermes": "Hermes"
         case "gemini": "Gemini"
@@ -505,7 +515,7 @@ struct HerdrPane: Identifiable, Hashable, Sendable {
     }
 
     private static let genericTitleRe = try! NSRegularExpression(
-        pattern: #"^(lead mode is (on|off) for this conversation.*|<?lead-report>.*|claude( code)?|codex|pi|omp|agy|antigravity|opencode|amp|devin|hermes|codebuddy( code)?|π( - .*)?|zsh|bash|fish|sh|pwsh|powershell|cmd|~.*|/.*|[a-z]:\\.*|.*\.exe( .*)?)$"#,
+        pattern: #"^(lead mode is (on|off) for this conversation.*|<?lead-report>.*|claude( code)?|codex|pi|omp|agy|antigravity|opencode|amp|devin|hermes|codebuddy( code)?|dim|π( - .*)?|zsh|bash|fish|sh|pwsh|powershell|cmd|~.*|/.*|[a-z]:\\.*|.*\.exe( .*)?)$"#,
         options: [.caseInsensitive]
     )
 
@@ -814,7 +824,13 @@ struct HerdrSnapshot: Equatable, Sendable {
         panes.filter { !$0.isSnoozed() && (($0.agent != nil && $0.agentStatus.needsYou) || $0.exited) }.sorted { $0.urgency < $1.urgency }
     }
 
-    var anyBlocked: Bool { panes.contains { !$0.isSnoozed() && $0.agent != nil && $0.agentStatus == .blocked } }
+    var anyBlocked: Bool { !asking().isEmpty }
+
+    /// The agents that ask something, less those of the chats put `away`
+    /// (marked Done or put off) and those waiting for a limit to end.
+    func asking(away: Set<String> = []) -> [HerdrPane] {
+        panes.filter { $0.agent != nil && $0.agentStatus == .blocked && !$0.isSnoozed() && !away.contains($0.tabID) }
+    }
 
     /// When the tab's chat last moved: its latest pane's.
     func lastActive(of tab: HerdrTab) -> Date? {
@@ -872,11 +888,10 @@ struct AgentSwarmTeam: Equatable, Sendable {
         return rest.isEmpty || rest.contains("/") ? nil : rest
     }
 
-    /// Each worker's or child terminal's tab, to the tab whose row it is
-    /// listed under: its coordinator's or parent pane's tab, followed up to
-    /// the top ancestor. A member in its parent's own tab is that tab's
-    /// further agent.
-    static func under(_ snapshot: HerdrSnapshot, _ teams: [AgentSwarmTeam]) -> [String: String] {
+    /// Each worker's or child terminal's tab, to its coordinator's or parent
+    /// pane's tab. A member in its parent's own tab is that tab's further
+    /// agent.
+    static func parents(_ snapshot: HerdrSnapshot, _ teams: [AgentSwarmTeam]) -> [String: String] {
         var direct: [String: String] = [:]
         for team in teams {
             guard let lead = snapshot.pane(team.lead), let leadTab = snapshot.tab(lead.tabID) else { continue }
@@ -894,6 +909,13 @@ struct AgentSwarmTeam: Equatable, Sendable {
                   snapshot.tab(parent.tabID) != nil else { continue }
             direct[tab.id] = parent.tabID
         }
+        return direct
+    }
+
+    /// Each of those tabs, to the tab whose row it is listed under: its
+    /// `parents` followed up to the top one.
+    static func under(_ snapshot: HerdrSnapshot, _ teams: [AgentSwarmTeam]) -> [String: String] {
+        let direct = parents(snapshot, teams)
         var out: [String: String] = [:]
         for (tab, first) in direct {
             var home = first
@@ -1653,6 +1675,9 @@ enum AgentKind: String, CaseIterable, Identifiable {
     /// Tencent's CodeBuddy Code: its chat is read from its session file on
     /// the Mac.
     case codebuddy
+    /// arcships' Dim Alpha (its command is dima): its chat is read from its
+    /// own database on the Mac.
+    case dim
 
     var id: String { rawValue }
 
@@ -1669,13 +1694,14 @@ enum AgentKind: String, CaseIterable, Identifiable {
         case .agy: "Antigravity"
         case .grok: "Grok Build"
         case .codebuddy: "CodeBuddy Code"
+        case .dim: "Dim"
         }
     }
 
     /// Whether Alma shows this agent as a chat with a composer rather than a terminal only.
     var hasChat: Bool {
         switch self {
-        case .claude, .codex, .pi, .omp, .agy, .opencode, .grok, .codebuddy: true
+        case .claude, .codex, .pi, .omp, .agy, .opencode, .grok, .codebuddy, .dim: true
         case .amp, .devin, .hermes: false
         }
     }
@@ -1694,6 +1720,7 @@ enum AgentKind: String, CaseIterable, Identifiable {
         case .agy: "Antigravity"
         case .grok: "Grok"
         case .codebuddy: "CodeBuddy"
+        case .dim: "Dim"
         }
     }
 
@@ -1710,6 +1737,7 @@ enum AgentKind: String, CaseIterable, Identifiable {
         case .agy: "AgentAgy"
         case .grok: "AgentGrok"
         case .codebuddy: "AgentCodeBuddy"
+        case .dim: "AgentDim"
         }
     }
 

@@ -117,7 +117,7 @@ struct RootView: View {
             Button("Keep Safe Mode", role: .cancel) {}
             Button("Open Normally") { LaunchGuard.shared.openNormally() }
         } message: {
-            Text("Alma didn't finish opening the last two times, so it opened on the chat list without restoring the last page. Updating Alma in TestFlight usually fixes this.")
+            Text("Alma didn't finish opening the last two times, so it opened on the chat list without restoring the last page. Updating Alma usually fixes this.")
         }
         // A shortcut with no Mac to talk to: say so rather than open on
         // the pairing page with nothing happening.
@@ -322,7 +322,7 @@ private struct DevComputerSurface: View {
                 // As the system keeps a bar: the window's safe area, below SwiftUI.
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(200))
-                    let root = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }.first
+                    let root = AppScenes.mains.compactMap { $0.keyWindow?.rootViewController }.first
                     root?.additionalSafeAreaInsets.right = Self.sideBar
                 }
             }
@@ -551,15 +551,43 @@ private struct ReconnectingNote: View {
         return app.relaySignIn
     }
 
+    /// The phone has no network, or the computer isn't there.
+    private var trouble: LinkTrouble? {
+        #if DEBUG
+        if let dev = Self.devTrouble { return dev }
+        #endif
+        guard app.status != .online, app.desktopRestarting == nil else { return nil }
+        return app.trouble
+    }
+
+    #if DEBUG
+    /// ALMA_DEV_LINK_TROUBLE=phone | away, beside ALMA_DEV_RECONNECT_NOTE=1.
+    private static let devTrouble: LinkTrouble? = switch ProcessInfo.processInfo.environment["ALMA_DEV_LINK_TROUBLE"] {
+    case "phone"?: .phoneOffline
+    case "away"?: .computerAway
+    default: nil
+    }
+    #endif
+
+    /// What is wrong and what to look at, where that is known and has to be
+    /// put right at the computer: a card first, one line once read.
+    private var card: (title: String, caption: String, id: String)? {
+        if let signIn { return (signIn.title, signIn.downCaption, "relaySignIn.down") }
+        guard let trouble else { return nil }
+        let p = app.pairing
+        guard let caption = trouble.caption(lastOnline: p.flatMap { LastOnline.of($0.id) }) else { return nil }
+        return (trouble.title(computer: p?.alias ?? p?.name), caption, "linkTrouble.away")
+    }
+
     var body: some View {
         ZStack {
-            if shown, !folded, let signIn {
+            if shown, !folded, let card {
                 // Retrying goes on behind it, but only the computer can
                 // end this: it says so, and never counts seconds.
-                RelaySignInCard(title: signIn.title, caption: signIn.downCaption)
+                RelaySignInCard(title: card.title, caption: card.caption)
                     .onTapGesture { app.retryConnection() }
                     .accessibilityHint("Retries now")
-                    .accessibilityIdentifier("relaySignIn.down")
+                    .accessibilityIdentifier(card.id)
                     .padding(.horizontal, TopChrome.noteSideMargin)
                     .padding(.top, TopChrome.noteTop)
                     .frame(maxWidth: .infinity, alignment: .top)
@@ -567,10 +595,16 @@ private struct ReconnectingNote: View {
             } else if shown {
                 // One short line: it may stay a while.
                 HStack(spacing: 8) {
-                    if signIn == nil { ProgressView().controlSize(.mini) }
-                    if let signIn {
-                        Text(signIn.title)
+                    if card == nil, trouble == nil { ProgressView().controlSize(.mini) }
+                    if let card {
+                        Text(card.title)
                             .font(.footnote.weight(.semibold))
+                    } else if let trouble {
+                        Text(trouble.title(computer: nil))
+                            .font(.footnote.weight(.semibold))
+                        + Text(" · Reconnects by itself")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     } else if app.desktopRestarting != nil {
                         // A restart this phone asked for: expected, not lost.
                         Text("Computer restarting to update")
@@ -593,7 +627,7 @@ private struct ReconnectingNote: View {
                 }
                 .foregroundStyle(Theme.Text.primary)
                 .lineLimit(1)
-                .padding(.leading, signIn == nil ? 12 : 14)
+                .padding(.leading, card == nil && trouble == nil ? 12 : 14)
                 .padding(.trailing, 14)
                 .padding(.vertical, 8)
                 // Text passing under it stays out of the words.
@@ -603,7 +637,7 @@ private struct ReconnectingNote: View {
                 .shadow(color: Theme.shade(0.18), radius: 12, y: 4)
                 .contentShape(Capsule())
                 .onTapGesture {
-                    if signIn != nil { unfolds += 1 }
+                    if card != nil { unfolds += 1 }
                     app.retryConnection()
                 }
                 .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94, anchor: .top)))
@@ -619,18 +653,21 @@ private struct ReconnectingNote: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: shown)
         .animation(.easeOut(duration: 0.2), value: signIn)
+        .animation(.easeOut(duration: 0.2), value: trouble)
         .animation(.timingCurve(0.23, 1, 0.32, 1, duration: 0.2), value: folded)
-        .task(id: "\(shown && signIn != nil)-\(unfolds)") {
+        .task(id: "\(shown && card != nil)-\(unfolds)") {
             folded = false
-            guard shown, signIn != nil else { return }
+            guard shown, card != nil else { return }
             try? await Task.sleep(for: .seconds(8))
             if !Task.isCancelled { folded = true }
         }
-        // A drop that lasts may be the computer's sign-in, not the network.
+        // A drop that lasts may not be the network: the computer is off, or
+        // its sign-in ran out.
         .task(id: shown) {
             while shown, !Task.isCancelled {
-                await app.checkRelaySignIn()
-                try? await Task.sleep(for: .seconds(15))
+                await app.checkWhyDown()
+                // The phone's own network costs nothing to look at.
+                try? await Task.sleep(for: .seconds(app.trouble == .phoneOffline ? 2 : 15))
             }
         }
         .onChange(of: app.foregroundTick) { _, _ in

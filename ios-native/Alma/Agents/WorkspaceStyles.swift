@@ -1,15 +1,20 @@
 import SwiftUI
 
-/// How the Agents home shows its workspaces above the list: the chips it
-/// always had, a two-column grid of cards, or a deck of one card at a time.
-/// The same choice exists on desktop and Android ("agents.workspaceStyle").
+/// How the Agents home shows its workspaces: in the page's own title, with
+/// nothing above the list, or above the list as chips, a two-column grid of
+/// cards, or a deck of one card at a time. The same choice exists on desktop
+/// and Android ("agents.workspaceStyle").
 enum WorkspaceStyle: String, CaseIterable, Identifiable {
-    case chips, cards, deck, tree
+    case title, chips, cards, deck, tree
+
+    /// What a phone that never picked one shows.
+    static let standard = WorkspaceStyle.title
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .title: String(localized: "Title Menu")
         case .chips: String(localized: "Chips")
         case .cards: String(localized: "Cards")
         case .deck: String(localized: "Deck")
@@ -19,6 +24,7 @@ enum WorkspaceStyle: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .title: "chevron.down"
         case .chips: "capsule"
         case .cards: "square.grid.2x2"
         case .deck: "rectangle.stack"
@@ -42,7 +48,9 @@ struct WorkspaceFace: Identifiable, Equatable {
     var icon: UIImage? = nil
 
     /// The serif letter on the card.
-    var mono: String {
+    var mono: String { Self.letter(label) }
+
+    static func letter(_ label: String) -> String {
         guard let first = label.first else { return "" }
         return String(first).uppercased()
     }
@@ -54,6 +62,7 @@ struct WorkspaceFace: Identifiable, Equatable {
     /// All, then each workspace in the bar's order (pinned first).
     static func all(
         _ snapshot: HerdrSnapshot,
+        away: Set<String> = [],
         muted: Set<String>,
         sort: AgentSort,
         pinned: [String] = [],
@@ -61,11 +70,12 @@ struct WorkspaceFace: Identifiable, Equatable {
         machine: (HerdrWorkspace) -> String? = { $0.machine }
     ) -> [WorkspaceFace] {
         let agents = snapshot.panes.filter { $0.agent != nil }
+        let waiting = Set(snapshot.asking(away: away).map(\.workspaceID))
         let pinnedSet = Set(pinned)
         var faces = [WorkspaceFace(
             id: "", label: String(localized: "All"), ws: nil, tabs: snapshot.tabs.count,
             working: agents.filter { $0.agentStatus == .working }.count,
-            waiting: agents.contains { $0.agentStatus == .blocked }, muted: false
+            waiting: !waiting.isEmpty, muted: false
         )]
         for ws in snapshot.workspaces(sortedBy: sort, pinned: pinned) {
             let ids = Set(ws.ids)
@@ -74,13 +84,39 @@ struct WorkspaceFace: Identifiable, Equatable {
                 id: ws.id, label: ws.label, machine: machine(ws), ws: ws,
                 tabs: snapshot.tabs.filter { ids.contains($0.workspaceID) }.count,
                 working: mine.filter { $0.agentStatus == .working }.count,
-                waiting: mine.contains { $0.agentStatus == .blocked },
+                waiting: !waiting.isDisjoint(with: ids),
                 muted: ws.ids.contains(where: muted.contains),
                 pinned: ws.ids.contains(where: pinnedSet.contains),
                 icon: ws.ids.lazy.compactMap { icons[$0] }.first
             ))
         }
         return faces
+    }
+}
+
+/// A workspace's mark beside a line of small type (an agent chat's title):
+/// what its card shows, the project's own logo, else its letter on a quiet
+/// tile. No taller than the line, so the title's glass keeps its height.
+struct WorkspaceMark: View {
+    var icon: UIImage?
+    var letter: String
+    @ScaledMetric(relativeTo: .caption2) private var size: CGFloat = 12
+
+    var body: some View {
+        Group {
+            if let icon {
+                LogoPicture(icon: icon, size: size, radius: size * 0.23)
+            } else if !letter.isEmpty {
+                RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                    .fill(Theme.Text.primary.opacity(0.1))
+                    .frame(width: size, height: size)
+                    .overlay { Text(letter).font(.system(size: size * 0.67, weight: .semibold)) }
+            } else {
+                Image(systemName: "folder.fill")
+            }
+        }
+        // The project's name is read out beside it.
+        .accessibilityHidden(true)
     }
 }
 
@@ -298,12 +334,7 @@ struct WorkspaceCards<Menu: View>: View {
             // pill, --pill on the chosen card.
             if let icon = f.icon {
                 // The project's own logo goes without the tile.
-                Image(uiImage: icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                    .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                LogoPicture(icon: icon, size: 24, radius: 5.5)
             } else {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(on ? Ink.rest : Ink.lifted)

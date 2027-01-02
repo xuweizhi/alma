@@ -34,8 +34,9 @@ type artTermSession struct {
 	vt       *vtTerm
 	conn     *api.ArtTermConn
 	status   string
-	gen      int  // bumps on reconnect: callbacks of an old socket drop
-	hadFocus bool // the focus as of the last frame (focusReport)
+	gen      int       // bumps on reconnect: callbacks of an old socket drop
+	hadFocus bool      // the focus as of the last frame (focusReport)
+	used     time.Time // the last key, paste or click that went to the program
 
 	// output the socket brought, not yet written (socket goroutine → UI)
 	mu      sync.Mutex
@@ -69,6 +70,7 @@ type artTermState struct {
 	creating   bool
 	wasVisible bool
 	focusReq   bool
+	quiet      bool // on screen since the chat is (artState.termQuiet)
 	copyReq    bool
 	copyClear  bool // let go of the selection once copied (artTermClipKey)
 	pasteReq   bool
@@ -227,7 +229,7 @@ func (a *App) artTermAutoCreate(s *artState, hasAgent bool) {
 		return // the frame that lays the area out comes first
 	}
 	st.autoDone = true
-	a.artTermCreate(s)
+	a.artTermMake(s, !st.quiet && !s.termQuiet)
 }
 
 // artTermSizedWait is how long a terminal waits for the tab to be laid out.
@@ -281,7 +283,10 @@ func (st *artTermState) add(a *App, id, name string) *artTermSession {
 }
 
 // create is createTerminal: "Terminal N", made active.
-func (a *App) artTermCreate(s *artState) {
+func (a *App) artTermCreate(s *artState) { a.artTermMake(s, true) }
+
+// artTermMake is artTermCreate, taking the keyboard or leaving it where it is.
+func (a *App) artTermMake(s *artState, focus bool) {
 	st := &s.term
 	c := s.cl(a)
 	if c == nil || s.wsID == "" || st.creating {
@@ -307,7 +312,7 @@ func (a *App) artTermCreate(s *artState) {
 				st.add(a, id, name)
 			}
 			st.active = id
-			st.focusReq = true
+			st.focusReq = st.focusReq || focus
 			a.artHdTermUsed(s) // hd_art.go
 		})
 	}()
@@ -465,6 +470,10 @@ func (ss *artTermSession) write(b []byte) {
 		}
 		ss.vt.reply = ss.vt.reply[:0]
 	}
+	if ss.vt.copied != "" {
+		termCopied(ss.vt.copied, ss.used)
+		ss.vt.copied = ""
+	}
 }
 
 // applySize resizes the emulator to its fit, or the shared grid where that
@@ -565,7 +574,8 @@ func (a *App) artTerminalTab(c *ui.Context, p *theme.Palette, s *artState, visib
 		st.load(a, s)
 	}
 	if visible && !st.wasVisible {
-		st.focusReq = true // the visibility effect: fit, then focus
+		st.quiet, s.termQuiet = s.termQuiet, false
+		st.focusReq = !st.quiet // the visibility effect: fit, then focus
 		st.autoDone = false
 		st.areaCols, st.areaRows, st.areaAsked, st.areaKnown = 0, 0, false, false
 		if ss := st.activeSession(); ss != nil {
@@ -619,27 +629,39 @@ func (a *App) artTermToolbar(c *ui.Context, p *theme.Palette, s *artState, activ
 	st.gridFocused = false // the grid, built after this, says so again
 	// h-9 is 29.25; Chromium snaps its bottom edge down to the device pixel
 	// and the native layout rounds it up, so 29 lands the border where it does.
-	ui.Row(c.Key("art-term-bar")).FillWidth().Height(29).Shrink(0).Padding(0, 3.25).AlignItems(ui.Center).
+	ui.Row(c.Key("art-term-bar")).FillWidth().Height(29).Shrink(0).Padding(0, 4).Gap(2).AlignItems(ui.Center).
 		Background(p.Muted.Alpha(0.3)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).Gap(1.625).Clip().Children(func() {
-			if agent != nil {
-				a.artHdAgentTab(c.Key("tt-agent"), p, s, agent, agentName) // hd_term.go
-			}
-			if !a.artReady() {
-				return // a herdr chat's agent alone (hd_term.go)
-			}
+		tabsArea := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).Gap(2)
+		tabCount := len(st.sessions)
+		if agent != nil {
+			tabCount++
+		}
+		stripW := max(0, tabsArea.LayoutBounds().W-26)
+		tabsArea.Children(func() {
 			var kill string
-			for _, ss := range st.sessions {
-				if a.artTermTabButton(c.Key("tt-"+ss.id), p, ss, ss == active) {
-					kill = ss.id
-				}
-			}
+			ui.ScrollHorizontal(c.Key("tt-scroll")).Scrollbars(false).Shrink(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(2).Children(func() {
+					if agent != nil {
+						a.artHdAgentTab(c.Key("tt-agent"), p, s, agent, agentName) // hd_term.go
+					}
+					if !a.artReady() {
+						return // a herdr chat's agent alone (hd_term.go)
+					}
+					for _, ss := range st.sessions {
+						if a.artTermTabButton(c.Key("tt-"+ss.id), p, ss, ss == active, stripW, tabCount) {
+							kill = ss.id
+						}
+					}
+				})
+			})
 			if kill != "" {
 				a.artTermAskClose(s, kill) // ux60_term_close.go
 			}
-			label := i18n.T("artifactsUi.newTerminal", "New Terminal")
-			if artTermGhostBtn(c.Key("tt-plus"), p, artTIPlus, label, kbLabel(artTermNewKey())) {
-				a.artTermCreate(s)
+			if a.artReady() {
+				label := i18n.T("artifactsUi.newTerminal", "New Terminal")
+				if artTermGhostBtn(c.Key("tt-plus"), p, artTIPlus, label, kbLabel(artTermNewKey())) {
+					a.artTermCreate(s)
+				}
 			}
 		})
 		if active == nil {
@@ -665,16 +687,26 @@ func (a *App) artTermToolbar(c *ui.Context, p *theme.Palette, s *artState, activ
 }
 
 // artTermTabButton is one session tab; it reports a click on its X.
-func (a *App) artTermTabButton(c *ui.Context, p *theme.Palette, ss *artTermSession, active bool) bool {
+func (a *App) artTermTabButton(c *ui.Context, p *theme.Palette, ss *artTermSession, active bool, stripW float32, tabCount int) bool {
 	st := &a.artS().term
-	b := ui.ButtonBase(c).Height(19.5).MaxWidth(120).Shrink(0).Padding(3.25, 6.5).Gap(3.25).AlignItems(ui.Center).
-		Radius(radiusMd).Label(artTermName(ss.name))
+	b := ui.ButtonBase(c).Height(20.5).Shrink(0).Gap(3.5).AlignItems(ui.Center).
+		Radius(999).Label(artTermName(ss.name))
+	hover := b.Hovered()
+	showX := active || hover
+	capW, _ := adaptiveTabCap(stripW, tabCount, 48, 140, 2, showX)
+	capW = b.AnimateWith("tw", capW, 150*time.Millisecond, twEaseOut)
+	b.MaxWidth(capW)
+	if showX {
+		b.Padding(0, 4, 0, 8)
+	} else {
+		b.Padding(0, 8, 0, 8)
+	}
 	fg := p.MutedForeground
 	switch {
 	case active:
 		b.Background(p.Background)
 		fg = p.Foreground
-	case b.Hovered():
+	case hover:
 		b.Background(rowHover(p))
 		fg = p.Foreground
 	}
@@ -683,29 +715,24 @@ func (a *App) artTermTabButton(c *ui.Context, p *theme.Palette, ss *artTermSessi
 		st.active = ss.id
 		st.focusReq = true
 	}
-	hover := b.Hovered()
-	killed := false
+	killed := b.MiddleClicked()
 	b.Children(func() {
 		if ss.project {
 			ui.Icon(c, piPlay).Size(8, 8).TextColor(fg).Shrink(0)
 		}
-		ui.Text(c, artTermName(ss.name)).FontSize(textXs).LineHeight(lhXs).TextColor(fg).SingleLine().Shrink(1).MinWidth(0).
+		ui.Text(c, artTermName(ss.name)).FontSize(textXs).LineHeight(lhXs).TextColor(fg).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0).
 			Margin(artTermTextNudge, 0, 0, 0)
-		x := ui.ButtonBase(c.Key("x")).Size(13, 13).Shrink(0).Radius(3.25).Justify(ui.Center).AlignItems(ui.Center).
-			Label(i18n.T("artifactsUi.closeTerminal", "Close terminal"))
-		op := float32(0)
-		if active || hover {
-			op = 0.6
+		if showX {
+			x := ui.ButtonBase(c.Key("x")).Size(13, 13).Shrink(0).Radius(999).Justify(ui.Center).AlignItems(ui.Center).
+				Label(i18n.T("artifactsUi.closeTerminal", "Close terminal"))
+			if x.Hovered() {
+				x.Background(p.Muted)
+			}
+			if x.Clicked() {
+				killed = true
+			}
+			x.Children(func() { ui.Icon(c, artTIX).Size(9.5, 9.5).TextColor(fg.Alpha(0.75)) })
 		}
-		if x.Hovered() {
-			x.Background(p.Muted)
-			op = 1
-		}
-		x.Opacity(op)
-		if x.Clicked() {
-			killed = true
-		}
-		x.Children(func() { ui.Icon(c, artTIX).Size(9.75, 9.75).TextColor(fg) })
 	})
 	return killed
 }

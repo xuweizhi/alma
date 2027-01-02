@@ -318,25 +318,23 @@ private struct SubagentFaceSlot: PreferenceKey {
 /// The subagents at work, in glass over the working bar. A row opens that
 /// subagent's own transcript, followed while it runs.
 struct SubagentList: View {
-    /// The subagent tool calls still running, oldest first.
-    let subagents: [HerdrChatItem]
+    /// Those at work, each followed by the ones it started.
+    let subagents: [SubagentNode]
     let open: (HerdrToolCall) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let morph = SubagentMotion.morph(reduceMotion)
-        let rows = VStack(spacing: 2) {
-            ForEach(Array(subagents.enumerated()), id: \.element.id) { index, item in
-                if let tool = item.tool {
-                    SubagentRow(tool: tool, started: item.time, index: index) { open(tool) }
-                        .transition(.asymmetric(
-                            insertion: .opacity
-                                .combined(with: .offset(y: 8))
-                                .combined(with: .scale(scale: 0.97, anchor: .bottom))
-                                .animation(morph.delay(0.05 + 0.035 * Double(min(index, 6)))),
-                            removal: .opacity.combined(with: .scale(scale: 0.97)).animation(.easeOut(duration: 0.18))
-                        ))
-                }
+        let rows = VStack(spacing: SubagentBranch.gap) {
+            ForEach(Array(subagents.enumerated()), id: \.element.id) { index, node in
+                SubagentRow(node: node, index: index) { open(node.tool) }
+                    .transition(.asymmetric(
+                        insertion: .opacity
+                            .combined(with: .offset(y: 8))
+                            .combined(with: .scale(scale: 0.97, anchor: .bottom))
+                            .animation(morph.delay(0.05 + 0.035 * Double(min(index, 6)))),
+                        removal: .opacity.combined(with: .scale(scale: 0.97)).animation(.easeOut(duration: 0.18))
+                    ))
             }
         }
         .padding(6)
@@ -358,20 +356,21 @@ struct SubagentList: View {
 }
 
 /// One subagent at work: what it was asked, its kind, how long it has run.
+/// One that waits for its own is dimmed, its clock stopped.
 private struct SubagentRow: View {
-    let tool: HerdrToolCall
-    let started: Date?
+    let node: SubagentNode
     let index: Int
     let action: () -> Void
 
     var body: some View {
+        let tool = node.tool
         // The face bobs, the kind shimmers and the clock ticks, every frame.
         // Inside a Button's label that churn cancelled the press, so a tap
         // often did nothing and people tapped again and again. The button
         // is a still shape behind the row; the live content is drawn on
         // top and lets touches through to it.
         HStack(spacing: 10) {
-            SubagentFace(side: 34, phase: Double(index) * 0.9)
+            SubagentFace(side: 34, phase: Double(index) * 0.9, resting: node.waiting)
                 .frame(width: 38, height: 38)
             VStack(alignment: .leading, spacing: 1) {
                 Text(tool.string("description") ?? tool.summary ?? String(localized: "Subagent"))
@@ -385,8 +384,8 @@ private struct SubagentRow: View {
                     .lineLimit(1)
                 // Still: a sweep on every row was noise; the clock says it runs.
             }
-            if let started, started < .now + 60 {
-                Text(timerInterval: started...Date.distantFuture, countsDown: false)
+            if let started = node.started, started < .now + 60 {
+                Text(timerInterval: started...Date.distantFuture, pauseTime: node.waiting ? node.ended.map { max($0, started) } : nil, countsDown: false)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Theme.Text.tertiary)
                     .fixedSize()
@@ -395,9 +394,19 @@ private struct SubagentRow: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(Theme.Text.tertiary)
         }
+            .opacity(node.waiting ? 0.55 : 1)
+            .animation(.easeOut(duration: 0.2), value: node.waiting)
+            .padding(.leading, CGFloat(node.depth) * SubagentBranch.step)
             .padding(.horizontal, 8)
             .padding(.vertical, 7)
             .frame(minHeight: 52)
+            .background {
+                if node.depth > 0 {
+                    SubagentBranch(depth: node.depth, last: node.last, past: node.past)
+                        // Flat ends: round ones lie over the next row's line, a darker dot.
+                        .stroke(Theme.Text.primary.opacity(0.16), lineWidth: 1)
+                }
+            }
             .allowsHitTesting(false)
             .background {
                 Button(action: action) {
@@ -430,8 +439,11 @@ private struct SubagentFace: View {
     var side: CGFloat
     /// Lengthens her rest a touch, so several faces drift out of step.
     var phase: Double = 0
-    /// Visual effects off (or Reduce Motion): her resting face, no nod.
-    @PlainEffects private var plain
+    /// Nothing to do but wait: her resting face, no nod.
+    var resting = false
+    /// Visual effects off (or Reduce Motion): the same.
+    @PlainEffects private var plainEffects
+    private var plain: Bool { plainEffects || resting }
 
     var body: some View {
         let face = SubagentExpression(phase: phase, still: plain)

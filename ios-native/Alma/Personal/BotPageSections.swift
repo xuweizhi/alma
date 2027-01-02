@@ -38,10 +38,7 @@ struct BotRoutinesSection: View {
             } label: {
                 Label("New Routine", systemImage: "plus")
             }
-        } header: {
-            Text("Routines")
         }
-        .id("routines")
     }
 
     /// "Text you first", as on the personal agent's page: the Mac keeps a
@@ -371,7 +368,7 @@ struct BotMemorySection: View {
                 }
             }
             NavigationLink {
-                BotMemoryEditorView(bot: bot, model: model)
+                BotMemoryEditorView(model: model)
             } label: {
                 Text(verbatim: "MEMORY.md")
             }
@@ -391,10 +388,7 @@ struct BotMemorySection: View {
                 }
             }
             .disabled(model.memory?.people.isEmpty ?? true)
-        } header: {
-            Text("Memory")
         }
-        .id("memory")
     }
 
     private var searchRow: some View {
@@ -428,54 +422,22 @@ struct BotMemorySection: View {
 /// MEMORY.md, editable: what the bot keeps in mind in every chat.
 struct BotMemoryEditorView: View {
     @AppEnvironment private var app
-    let bot: BotProfile
     let model: BotPageModel
-    @State private var text = ""
-    @State private var loaded = false
-    @State private var busy = false
-    @State private var error: String?
-
-    private var saved: String { model.memory?.memory ?? "" }
+    @State private var text = AutoSave("")
 
     var body: some View {
-        Form {
-            if let error {
-                Text(error).font(.footnote).foregroundStyle(Theme.Text.destructive)
-            }
-            Section {
-                TextEditor(text: $text)
-                    .font(.system(.callout, design: .monospaced))
-                    .frame(minHeight: 320)
+        BotTextPage(title: Text(verbatim: "MEMORY.md"), text: text, unread: model.memory == nil ? model.error : nil) {
+            await model.loadMemory(app.api)
+        }
+        .task(id: app.connectionGeneration) {
+            let api = app.api, model = model
+            text.send = { value, _ in
+                try await model.saveMemory(value, api: api)
+                return model.memory?.memory
             }
         }
-        .navigationTitle(Text(verbatim: "MEMORY.md"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { save() }
-                    .disabled(busy || !loaded || text == saved)
-            }
-        }
-        .task {
-            guard !loaded else { return }
-            text = saved
-            loaded = true
-        }
-    }
-
-    private func save() {
-        busy = true
-        error = nil
-        Task {
-            defer { busy = false }
-            do {
-                try await model.saveMemory(text, api: app.api)
-                text = saved
-                Haptics.notify(.success)
-            } catch {
-                self.error = error.localizedDescription
-                Haptics.notify(.error)
-            }
+        .onChange(of: model.memory?.memory, initial: true) { _, memory in
+            if let memory { text.read(memory) }
         }
     }
 }

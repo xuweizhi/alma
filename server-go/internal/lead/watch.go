@@ -306,6 +306,17 @@ func (s *Service) refreshOne(ctx context.Context, ref string, p *Ref, panes map[
 		chat, ok := chats[p.Pane]
 		var hp *herdrPane
 		if ok {
+			s.lock()
+			held := s.holds(ref, chat.agent, "", chat.cwd)
+			s.mu.Unlock()
+			if held == holdsMaybe {
+				return
+			}
+			if held == holdsNot {
+				chat, ok = remoteChat{}, false
+			}
+		}
+		if ok {
 			landed(chat.status)
 			hp = &herdrPane{agent: chat.agent, status: chat.status}
 		}
@@ -325,6 +336,17 @@ func (s *Service) refreshOne(ctx context.Context, ref string, p *Ref, panes map[
 		panes = s.snapPanes()
 	}
 	pane := panes[p.Pane]
+	if pane != nil {
+		s.lock()
+		held := s.holdsPane(ref, pane)
+		s.mu.Unlock()
+		if held == holdsMaybe {
+			return // as it was last seen, until it is plain who is there
+		}
+		if held == holdsNot {
+			pane = nil
+		}
+	}
 	var hp *herdrPane
 	status, title := "", ""
 	if pane != nil {
@@ -367,6 +389,9 @@ func (s *Service) Sweep(ctx context.Context) {
 	needLocalPanes := false
 	for _, k := range s.order {
 		l := s.leads[k]
+		if p := ParseRef(k); p != nil && p.Kind == "herdr" && p.ComputerID == "" {
+			needLocalPanes = true // the lead's own terminal: whose is it now?
+		}
 		recentActive := l.Active && (nowMs-l.Updated < settledLeadWindowMs)
 		for _, c := range l.Children {
 			if c.Archived {
@@ -413,6 +438,9 @@ func (s *Service) Sweep(ctx context.Context) {
 	var panes map[string]*Pane
 	if needLocalPanes {
 		panes = s.snapPanes()
+		s.lock()
+		s.seeLeads(panes)
+		s.mu.Unlock()
 	}
 
 	var touched []string
@@ -430,6 +458,15 @@ func (s *Service) Sweep(ctx context.Context) {
 	if len(localSettled) > 0 && panes != nil {
 		for _, it := range localSettled {
 			pane := panes[it.p.Pane]
+			s.lock()
+			held := s.holdsPane(it.c.Ref, pane)
+			s.mu.Unlock()
+			if held == holdsMaybe {
+				continue
+			}
+			if held == holdsNot {
+				pane = nil
+			}
 			if pane != nil && (pane.threadStatus() == "working" || pane.threadStatus() == "blocked") {
 				it.settledState = ""
 				pollItems = append(pollItems, it)
@@ -529,6 +566,10 @@ func (s *Service) Sweep(ctx context.Context) {
 	s.fixPulls(ctx)
 	s.lock()
 	s.syncHerdrLeadMode()
+	if s.seatsNew {
+		s.seatsNew = false
+		s.save()
+	}
 	notes := len(s.pendingNotes.keys) > 0
 	s.mu.Unlock()
 	if notes {
@@ -808,6 +849,12 @@ func (s *Service) tellLead(ctx context.Context, ref, text string) bool {
 	if hd == nil || pane == nil {
 		return pane == nil && panes != nil
 	}
+	s.lock()
+	held := s.holdsPane(ref, pane)
+	s.mu.Unlock()
+	if held != holdsIt { // never another conversation's business
+		return held == holdsNot
+	}
 	if pane.AgentStatus == "working" || pane.AgentStatus == "blocked" {
 		return false
 	}
@@ -996,6 +1043,9 @@ func (s *Service) Read(ctx context.Context, q *jsonx.Object) (*jsonx.Object, err
 		ref = r
 	}
 	p := ParseRef(ref)
+	if s.othersNow(ref, p) {
+		return nil, errf(404, "%s", elsewhere)
+	}
 	conv, err := s.conversationOf(ctx, p, limit)
 	if err != nil {
 		return nil, err

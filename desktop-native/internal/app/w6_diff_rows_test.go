@@ -26,7 +26,7 @@ func TestDiffWrappedLinesDoNotOverlap(t *testing.T) {
 			key := fmt.Sprintf("diffrows-%d", n)
 			tt := ui.NewTester(func(c *ui.Context) {
 				ui.Column(c).Fill().Background(paletteLight.Background).Padding(16).Children(func() {
-					a.w6DiffView(c, paletteLight, key, "", strings.Join(lines, "\n"), "", 1, true)
+					a.w6DiffChanges(c, paletteLight, key, []hdcChange{{new: strings.Join(lines, "\n"), at: diffAt{whole: true}}}, w6DiffOpts{bare: true, done: true})
 				})
 			}, 700, 520)
 			tt.SetScale(2)
@@ -38,7 +38,9 @@ func TestDiffWrappedLinesDoNotOverlap(t *testing.T) {
 				if x1DiffWraps[st] == nil {
 					t.Fatal("the long diff is not drawn by x1DiffWrapped")
 				}
-				st.scroll.Y = 0 // it follows the end
+				if st.scroll.Y != 0 {
+					t.Errorf("a finished diff opens at %.0f, not its top", st.scroll.Y)
+				}
 				tt.Frame()
 				tt.Advance(50 * time.Millisecond)
 				tt.Frame()

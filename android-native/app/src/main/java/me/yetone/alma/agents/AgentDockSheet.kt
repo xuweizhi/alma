@@ -48,7 +48,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,7 +93,7 @@ import me.yetone.alma.design.NavStack
 import me.yetone.alma.design.NavTextButton
 import me.yetone.alma.design.NavTitle
 import me.yetone.alma.design.PathLine
-import me.yetone.alma.design.SegmentedPicker
+import me.yetone.alma.design.SectionNavBar
 import me.yetone.alma.design.Spinner
 import me.yetone.alma.design.SwipeAction
 import me.yetone.alma.design.SwipeRow
@@ -238,8 +237,17 @@ private fun AgentDockRoot(
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().background(Theme.Surface.background)) {
-        NavBar(
-            title = { NavTitle(title) },
+        // Without the hidden ones, the one open kept.
+        val settings = LocalApp.current?.settings
+        SectionNavBar(
+            title,
+            AgentDockTab.entries.filter { t ->
+                // No shell on a machine the computer only reaches through Herdr.
+                (t != AgentDockTab.Terminal || model.machine == null) &&
+                    (t == tab || settings == null || t.feature?.let(settings::shows) != false)
+            },
+            tab, { it.label }, onTab,
+            onDone = onDismiss,
             leading = {
                 Box {
                     NavCircleButton("ellipsis.circle", "More") { menu = true }
@@ -256,16 +264,7 @@ private fun AgentDockRoot(
                     )
                 }
             },
-            trailing = { NavTextButton("Done", weight = FontWeight.SemiBold) { onDismiss() } },
         )
-        Box(
-            Modifier.fillMaxWidth().background(Theme.Surface.background)
-                .padding(horizontal = Theme.Spacing.gutter).padding(top = 11.5.dp, bottom = 8.dp),
-        ) {
-            // Without the hidden ones, the one open kept.
-            val settings = LocalApp.current?.settings
-            SegmentedPicker(AgentDockTab.entries.filter { t -> t == tab || settings == null || t.feature?.let(settings::shows) != false }, tab, { it.label }, onTab)
-        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 AgentDockTab.Files -> AgentFolderBody(model.files, null)
@@ -603,7 +602,7 @@ private fun GitRow(model: AgentDockModel, f: GitFile, onDiscard: (GitFile) -> Un
                 Box(Modifier.width(16.dp), contentAlignment = Alignment.Center) {
                     if (f.id in model.busy) Spinner(13.dp) else GitStatusLetter(f)
                 }
-                T(f.name, IosFont.subheadline, Sys.label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                T(f.name, IosFont.subheadline, Sys.label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, verbatim = true)
                 if (f.folder.isNotEmpty()) {
                     T(f.folder, IosFont.footnote, Sys.tertiaryLabel, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.StartEllipsis)
                 }

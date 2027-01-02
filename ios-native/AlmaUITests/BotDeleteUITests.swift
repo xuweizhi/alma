@@ -23,16 +23,17 @@ final class BotDeleteUITests: XCTestCase {
         XCTAssertTrue(writer.waitForExistence(timeout: 30), "no Writer row")
         let alma = app.staticTexts["Alma"].firstMatch
         XCTAssertTrue(alma.exists, "no Alma row")
-        let almaRow = app.buttons["Alma, Default, @alma"]
+        let almaRow = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Alma, Default, @alma'")).firstMatch
 
         // Swipe → Delete → the question; Cancel keeps the bot.
         // Across the whole row, from its trailing edge: a swipe that starts
         // on the label alone can read as a tap.
+        // Not the whole way: a full swipe asks at once, with no button left.
         let w = app.windows.firstMatch.frame.width
         let y = writer.frame.midY + 8
         let from = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: w - 30, dy: y))
-        let to = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: y))
-        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0.1)
+        let to = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: w - 180, dy: y))
+        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0.1)
         let swipeDelete = app.buttons["Delete"]
         XCTAssertTrue(swipeDelete.waitForExistence(timeout: 5), "no Delete after a swipe")
         shot("ios-bots-swipe-delete")

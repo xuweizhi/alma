@@ -541,6 +541,8 @@ struct PendingPrompt: Equatable, Sendable {
         /// What answers it in place of its number: groups of keys, a pause
         /// between them (agy's approval panel, `agyApprovalOptions`).
         var keys: [[String]]? = nil
+        /// The choice takes the user's words, in a field `keys` open (Dim).
+        var write: Write? = nil
         var id: String { number }
 
         /// agy's own row for the user's words. Claude Code's "Type
@@ -551,6 +553,13 @@ struct PendingPrompt: Equatable, Sendable {
         var writeInIsOpen: Bool { label.hasPrefix(PendingPrompt.writeInOpen) }
         /// A row for the user's words that still shows its hint.
         var hasNoWordsYet: Bool { label.hasPrefix("Type something") || isWriteIn }
+    }
+
+    /// How words go into a choice's field: as many erased as it holds, then
+    /// the words, then the keys that send them.
+    struct Write: Equatable, Sendable {
+        var erase: Int
+        var done: [[String]]
     }
 
     /// What the question is about, from the panel above it: the tool, what
@@ -571,6 +580,9 @@ struct PendingPrompt: Equatable, Sendable {
         var raw: String? = nil
         /// The command is the transcript's (`aligned(with:)`), not the screen's.
         var fromCall = false
+        /// The question itself says what is asked for ("Would you like to run
+        /// the following command?"), so the command needs no heading.
+        var untitled = false
     }
 
     var question: String?
@@ -581,6 +593,11 @@ struct PendingPrompt: Equatable, Sendable {
     /// A multiple-choice question's closing row (`Submit`, or `Next` before
     /// another question): its label, and its row, after the options it follows.
     var submit: (label: String, row: Int)?
+    /// What submits it, where no cursor goes to its row (Dim).
+    var submitKeys: [[String]]?
+    /// It goes in with nothing ticked too: omp's form takes a question left
+    /// without an answer.
+    var submitEmpty = false
     /// The row the cursor is on. Rows run the options, with `submit` among them.
     var cursor: Int?
     /// The choices carry no numbers on screen (Claude Code's own dialogs,
@@ -589,6 +606,8 @@ struct PendingPrompt: Equatable, Sendable {
     var bare = false
     /// The keys under the dialog say Esc dismisses it.
     var cancel = false
+    /// What dismisses it where one Esc doesn't (omp's form).
+    var cancelKeys: [[String]]?
     /// The keys line under the choices ("Esc to cancel · Tab to amend").
     var hints: String?
     /// One question of a few (Claude Code's AskUserQuestion): the row over
@@ -618,7 +637,8 @@ struct PendingPrompt: Equatable, Sendable {
 
     static func == (a: Self, b: Self) -> Bool {
         a.question == b.question && a.options == b.options && a.cursor == b.cursor && a.context == b.context && a.header == b.header && a.bare == b.bare && a.cancel == b.cancel
-            && a.hints == b.hints && a.fromCall == b.fromCall && a.spaceToggles == b.spaceToggles
+            && a.hints == b.hints && a.fromCall == b.fromCall && a.spaceToggles == b.spaceToggles && a.submitKeys == b.submitKeys
+            && a.submitEmpty == b.submitEmpty && a.cancelKeys == b.cancelKeys
             && a.tabs == b.tabs && a.tab == b.tab
             && a.submit?.label == b.submit?.label && a.submit?.row == b.submit?.row
     }
@@ -678,6 +698,7 @@ struct PendingPrompt: Equatable, Sendable {
     /// "Write-in...".
     func isFreeText(_ i: Int) -> Bool {
         let option = options[i]
+        if option.write != nil || option.keys != nil { return option.write != nil }
         if option.hasNoWordsYet { return true }
         return submit != nil && option.checked != nil && i == options.lastIndex { $0.checked != nil }
     }
@@ -740,7 +761,7 @@ struct PendingPrompt: Equatable, Sendable {
                 }
                 context.command = command
                 context.fromCall = true
-                if context.title.isEmpty { context.title = "Bash command" }
+                if context.title.isEmpty, !context.untitled { context.title = "Bash command" }
                 if let description = call.string("description"), !description.isEmpty { context.detail = [description] }
                 out.context = context
                 break
@@ -828,7 +849,7 @@ struct PendingPrompt: Equatable, Sendable {
         let at = lines.lastIndex { $0.range(of: #"^[\s│┃║]*(?:[❯›>]\s*)?1[.)]\s"#, options: .regularExpression) != nil }
             ?? lines.lastIndex { String($0.unicodeScalars.drop { cursors.contains($0) }).hasPrefix(first) }
         guard let at else { return "" }
-        let above = String(unspaced(lines[..<at].joined()).filter { !"─━═╌╭╮╰╯".contains($0) })
+        let above = String(unspaced(lines[..<at].joined()).filter { !"─━═╌╭╮╰╯▔▁".contains($0) })
         guard let codex = above.range(of: "Wouldyouliketo", options: .backwards) else { return above }
         return String(above[codex.lowerBound...])
     }
@@ -859,7 +880,7 @@ struct PendingPrompt: Equatable, Sendable {
         return label[..<gap.lowerBound].trimmingCharacters(in: .whitespaces)
     }
 
-    private static let frame = CharacterSet(charactersIn: "│┃║ ").union(.whitespaces)
+    static let frame = CharacterSet(charactersIn: "│┃║ ").union(.whitespaces)
 
     /// The last numbered list (1, 2, …) on screen, and the line above it.
     static func parse(_ screen: String) -> PendingPrompt? {
@@ -869,7 +890,10 @@ struct PendingPrompt: Equatable, Sendable {
         var whole = blankHcNotes(screen.components(separatedBy: "\n"))
         if let approval = agyApproval(whole) { return approval }
         if let approval = ompApproval(whole) { return approval }
+        if let asked = dimPrompt(whole) { return asked }
         if let sheet = ompSwitchSheet(whole) { return sheet }
+        if let review = codexHooks(whole) { return review }
+        if let form = ompAsk(whole) { return form }
         let off = max(0, whole.count - 40)
         var raw = Array(whole[off...])
         // A panel beside the prompt (Claude Code's diff view) shares its rows:
@@ -927,7 +951,7 @@ struct PendingPrompt: Equatable, Sendable {
         // numbered one is the reply above it (pi's /model under a summary).
         if let bare = parseBareAt(raw), bare.first > best.end { return bare.prompt }
         let question = lines[..<best.start].reversed().first { line in
-            !line.isEmpty && !line.allSatisfy { "─━═╭╮╰╯".contains($0) }
+            !line.isEmpty && !line.allSatisfy { "─━═╭╮╰╯▔▁".contains($0) }
         }
         guard isMenu(raw, lines, best.start, best.end, best.options, submit: best.submit != nil, question: question) else { return parseBare(raw) ?? grokHotkeyPrompt(whole) }
         var prompt = PendingPrompt(question: question, options: best.options)
@@ -976,6 +1000,7 @@ struct PendingPrompt: Equatable, Sendable {
         } else if let i = best.options.firstIndex(where: \.selected) {
             prompt.cursor = prompt.row(ofOption: i)
         }
+        codexApproval(whole, choicesAt: off + best.start, &prompt)
         return prompt
     }
 
@@ -1035,7 +1060,7 @@ struct PendingPrompt: Equatable, Sendable {
         var k = start - 1
         while k >= 0, start - k <= 12 {
             let t = lines[k]
-            if t.isEmpty || isRule(t) || t.allSatisfy({ "─━═╭╮╰╯".contains($0) }) {
+            if t.isEmpty || isRule(t) || t.allSatisfy({ "─━═╭╮╰╯▔▁".contains($0) }) {
                 if !above.isEmpty { break }
             } else {
                 above.append(t)
@@ -1110,17 +1135,18 @@ struct PendingPrompt: Equatable, Sendable {
     }
 
     /// The screen ends in the agent's input box, its footer under it ("esc
-    /// to cancel" while agy works, "? for shortcuts" when it is idle): no
-    /// dialog is up then, since one takes the input box's place. herdr calls
-    /// idle agy blocked when its last answer ends in a numbered list
-    /// (X: @Orz_C). desktop-native's herdr.InputBoxShows.
+    /// to cancel" while agy works, "? for shortcuts" when it is idle,
+    /// "1 artifact · /artifact to review" when it left one): no dialog is up
+    /// then, since one takes the input box's place. herdr calls idle agy
+    /// blocked when its last answer ends in a numbered list (X: @Orz_C).
+    /// desktop-native's herdr.InputBoxShows.
     static func inputBoxShows(_ screen: String) -> Bool {
         let lines = blankHcNotes(screen.components(separatedBy: "\n"))
-        // agy's and omp's approval panels stand over their input boxes.
-        if agyApprovalRow(lines) != nil || ompApprovalRow(lines) != nil { return false }
+        // agy's, omp's and Dim's panels stand over their input boxes.
+        if agyApprovalRow(lines) != nil || ompApprovalRow(lines) != nil || ompAskShows(lines) || dimPrompt(lines) != nil { return false }
         var h = hintRow(lines)
         if h == nil, let last = lines.lastIndex(where: { !$0.trimmingCharacters(in: frame).isEmpty }),
-           lines[last].trimmingCharacters(in: frame).prefixMatch(of: /(\? for shortcuts|Press up to edit queued messages)\b/) != nil {
+           lines[last].trimmingCharacters(in: frame).prefixMatch(of: /(\? for shortcuts|[Pp]ress \S+ to edit queued messages|[0-9]+ \S+ · \/[a-z]+)\b/) != nil {
             h = last
         }
         guard let h else { return false }
@@ -1169,7 +1195,7 @@ struct PendingPrompt: Equatable, Sendable {
     /// its input box all through a turn. desktop-native's herdr.ScreenDialog.
     static func screenDialog(_ screen: String) -> Bool {
         let lines = blankHcNotes(screen.components(separatedBy: "\n"))
-        if agyApprovalRow(lines) != nil || ompApprovalRow(lines) != nil || ompSwitchSheet(lines) != nil { return true }
+        if agyApprovalRow(lines) != nil || ompApprovalRow(lines) != nil || ompAskShows(lines) || ompSwitchSheet(lines) != nil || dimPrompt(lines) != nil { return true }
         guard let h = hintRow(lines) else { return false }
         // Keys above the input box are the transcript's: a dialog takes its place.
         return !underInputBox(lines, h) && !inputBoxBelow(lines, h)
@@ -1177,8 +1203,12 @@ struct PendingPrompt: Equatable, Sendable {
 
     /// The screen ends in a choice the banner can answer, one the agent
     /// doesn't report itself blocked on (pi's /model, Claude Code's own
-    /// dialogs).
-    static func screenAsks(_ plain: String) -> Bool { screenDialog(plain) && parse(plain) != nil }
+    /// dialogs). `codex`: the screen is Codex's, whose own panels mostly
+    /// only tell.
+    static func screenAsks(_ plain: String, codex: Bool = false) -> Bool {
+        guard screenDialog(plain), let prompt = parse(plain) else { return false }
+        return !codex || codexPanelAsks(plain, prompt)
+    }
 
     private static func isRule(_ t: String) -> Bool { t.count >= 3 && t.allSatisfy { "─━═".contains($0) } }
 
@@ -1192,14 +1222,14 @@ struct PendingPrompt: Equatable, Sendable {
         guard !line.isEmpty, let first = raw.unicodeScalars.first, let last = raw.trimmingCharacters(in: .whitespaces).unicodeScalars.last,
               !frame.contains(first), !"│┃║".unicodeScalars.contains(last) else { return false }
         if line.wholeMatch(of: /^([❯›>]\s*)?(\d{1,2})[.)](?:\s+(.+))?$/) != nil || line.wholeMatch(of: /^([❯›>]\s*)?(Submit|Next)(\s{3,}.*)?$/) != nil { return false }
-        if line.allSatisfy({ "─━═╭╮╰╯".contains($0) }) { return false }
+        if line.allSatisfy({ "─━═╭╮╰╯▔▁".contains($0) }) { return false }
         let keys = line.contains("(") ? parenRe.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "") : line
         return hint.firstMatch(in: keys, range: NSRange(keys.startIndex..., in: keys)) == nil
     }
 
     /// A choice's label with the row it wraps onto: a space between words,
     /// none between Chinese or Japanese characters.
-    private static func join(_ label: String, _ more: String) -> String {
+    static func join(_ label: String, _ more: String) -> String {
         guard let l = label.last, let m = more.first else { return label + more }
         return TerminalCells.width(of: l) == 2 && TerminalCells.width(of: m) == 2 ? label + more : label + " " + more
     }
@@ -1490,7 +1520,7 @@ struct PendingPrompt: Equatable, Sendable {
 
     /// What the question at row `q` is about, from the rows above it, read
     /// by their shape rather than their count: up to the rule that opens the
-    /// panel (─ or ╭), or to the top of the screen when the panel is taller
+    /// panel (─, ▔ or ╭), or to the top of the screen when the panel is taller
     /// than it (`clipped`). In it, blocks part at blank and dashed (╌) rows,
     /// and a block's rows are either quoted (│) or not. Claude Code's panel:
     ///
@@ -1512,7 +1542,7 @@ struct PendingPrompt: Equatable, Sendable {
         var i = q - 1
         while i >= 0 {
             let t = raw[i].trimmingCharacters(in: .whitespaces)
-            if !t.isEmpty, t.allSatisfy({ "─━═╭╮".contains($0) }) { break }
+            if !t.isEmpty, t.allSatisfy({ "─━═╭╮▔▁".contains($0) }) { break }
             i -= 1
         }
         let clipped = i < 0
@@ -1538,23 +1568,17 @@ struct PendingPrompt: Equatable, Sendable {
         var width = 0
         for l in raw[max(i, 0)..<q] {
             let t = l.trimmingCharacters(in: .whitespaces)
-            if !t.isEmpty, t.allSatisfy({ "─━═╭╮╌┄┈╍".contains($0) }) {
+            if !t.isEmpty, t.allSatisfy({ "─━═╭╮╌┄┈╍▔▁".contains($0) }) {
                 width = max(width, TerminalCells.width(of: trimRight(l)))
             }
         }
         if width == 0 { width = raw.map { TerminalCells.width(of: trimRight($0)) }.max() ?? 0 }
         width -= 1
 
-        struct Row {
-            /// The row's words, frame and quote bar gone.
-            var text: String
-            /// Where its words end on screen, in cells.
-            var cells: Int
-        }
         struct Block {
             var quoted: Bool
             var indented: Bool
-            var rows: [Row]
+            var rows: [PanelRow]
         }
         var blocks: [Block] = []
         var open = false
@@ -1586,7 +1610,7 @@ struct PendingPrompt: Equatable, Sendable {
                 text.removeFirst()
                 if text.hasPrefix(" ") { text.removeFirst() }
             }
-            let row = Row(text: text, cells: TerminalCells.width(of: line) + (width - edge))
+            let row = PanelRow(text: text, cells: TerminalCells.width(of: line) + (width - edge))
             if open, let last = blocks.last, last.quoted == quoted {
                 blocks[blocks.count - 1].rows.append(row)
             } else {
@@ -1594,26 +1618,7 @@ struct PendingPrompt: Equatable, Sendable {
                 open = true
             }
         }
-        // Joins rows the terminal wrapped and keeps the line breaks the text
-        // has: a row ends where the text did when the next row's first word
-        // would have fit after it. A word too long for a row is cut at the
-        // edge (a path, a run of CJK): it goes back together without a space.
-        func unwrap(_ rows: [Row]) -> [String] {
-            var out: [String] = []
-            for (k, r) in rows.enumerated() {
-                if k > 0 {
-                    let prev = rows[k - 1]
-                    if prev.cells + 1 + firstWordCells(r.text) > width {
-                        let full = prev.cells + (r.text.first.map { TerminalCells.width(of: $0) } ?? 0) > width
-                        let sep = full && lastWordCells(prev.text) + firstWordCells(r.text) > width - 4 ? "" : " "
-                        out[out.count - 1] += sep + r.text
-                        continue
-                    }
-                }
-                out.append(r.text)
-            }
-            return out
-        }
+        func unwrap(_ rows: [PanelRow]) -> [String] { unwrapRows(rows, width: width) }
         func lines(_ b: Block) -> String { unwrap(b.rows).joined(separator: "\n") }
         func prose(_ b: Block) -> String { b.rows.map { $0.text.trimmingCharacters(in: .whitespaces) }.joined(separator: " ") }
         func rawText() -> Context? {
@@ -1655,7 +1660,36 @@ struct PendingPrompt: Equatable, Sendable {
         return context
     }
 
-    private static func trimRight(_ s: String) -> String {
+    /// A row of a panel.
+    struct PanelRow {
+        /// The row's words, frame and quote bar gone.
+        var text: String
+        /// Where its words end on screen, in cells.
+        var cells: Int
+    }
+
+    /// Joins rows the terminal wrapped and keeps the line breaks the text
+    /// has: a row ends where the text did when the next row's first word
+    /// would have fit after it. A word too long for a row is cut at the edge
+    /// (a path, a run of CJK): it goes back together without a space.
+    static func unwrapRows(_ rows: [PanelRow], width: Int) -> [String] {
+        var out: [String] = []
+        for (k, r) in rows.enumerated() {
+            if k > 0, !r.text.isEmpty {
+                let prev = rows[k - 1]
+                if prev.cells + 1 + firstWordCells(r.text) > width {
+                    let full = prev.cells + (r.text.first.map { TerminalCells.width(of: $0) } ?? 0) > width
+                    let sep = full && lastWordCells(prev.text) + firstWordCells(r.text) > width - 4 ? "" : " "
+                    out[out.count - 1] += sep + r.text
+                    continue
+                }
+            }
+            out.append(r.text)
+        }
+        return out
+    }
+
+    static func trimRight(_ s: String) -> String {
         var s = Substring(s)
         while s.last == " " { s.removeLast() }
         return String(s)
@@ -1663,12 +1697,12 @@ struct PendingPrompt: Equatable, Sendable {
 
     /// How wide `s`'s first word is, up to a space: the unit the terminal's
     /// word wrap moves to the next row (a run of CJK is one too).
-    private static func firstWordCells(_ s: String) -> Int {
+    static func firstWordCells(_ s: String) -> Int {
         s.prefix { !$0.isWhitespace }.reduce(0) { $0 + TerminalCells.width(of: $1) }
     }
 
     /// How wide `s`'s last word is.
-    private static func lastWordCells(_ s: String) -> Int {
+    static func lastWordCells(_ s: String) -> Int {
         s.reversed().prefix { !$0.isWhitespace }.reduce(0) { $0 + TerminalCells.width(of: $1) }
     }
 
@@ -3792,7 +3826,7 @@ extension PendingPrompt {
         pattern: #"\bdeny and send\b"#,
         options: [.caseInsensitive])
 
-    private static func isOmpApprovalBottom(_ t: String) -> (ascii: Bool, ok: Bool) {
+    static func isOmpApprovalBottom(_ t: String) -> (ascii: Bool, ok: Bool) {
         guard t.count >= 6 else { return (false, false) }
         if t.hasPrefix("╰"), t.hasSuffix("╯") {
             return (false, t.dropFirst().dropLast().allSatisfy { $0 == "─" })
@@ -3814,7 +3848,7 @@ extension PendingPrompt {
         return t.hasPrefix("├") && t.hasSuffix("┤") && t.dropFirst().dropLast().allSatisfy { $0 == "─" }
     }
 
-    private static func ompApprovalInner(_ line: String, ascii: Bool) -> String? {
+    static func ompApprovalInner(_ line: String, ascii: Bool) -> String? {
         let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let v: Character = ascii ? "|" : "│"
         guard t.count >= 2, t.first == v, t.last == v else { return nil }

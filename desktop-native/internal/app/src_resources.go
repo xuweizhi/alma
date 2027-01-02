@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -485,7 +486,7 @@ func (a *App) srcResourcesButton(c *ui.Context, p *theme.Palette) {
 		return
 	}
 	rr, _ := a.srcResRight()
-	box := ui.Box(c.Key("src-res-corner")).Absolute().Top(titleLineTop(22.75))
+	box := ui.Box(c.Key("src-res-corner")).Absolute().Top(titleLineTop(tbToolW))
 	box.Right(box.AnimateWith(srcResRightKey{}, rr, 300*time.Millisecond, twEaseOut))
 	box.Children(func() { a.srcResourcesTrigger(c, p, outs, srcs) })
 }
@@ -504,11 +505,36 @@ func (a *App) srcResRight() (float32, bool) {
 	rr := a.titleCornerRight(4) + 8
 	if d := a.crew.cache[a.current]; d != nil && len(d.missions) > 0 && a.crew.pillW > 0 {
 		pl, pr := a.cvCrewPillRight()+a.crew.pillW, a.cvCrewPillRight()
-		if rr < pl+8 && rr+22.75 > pr-8 {
+		if rr < pl+8 && rr+a.srcResW() > pr-8 {
 			rr = pl + 8 + 8
 		}
 	}
 	return rr, true
+}
+
+// The button is a tool's box with its count beside the icon.
+const (
+	srcResPad   = 5 // the box's padding, as a tool's icon has round it
+	srcResGap   = 2 // between the icon and the count
+	srcResDigit = 7 // a figure of the count
+)
+
+// srcResCount is the count the button says, "" for none.
+func (a *App) srcResCount() string {
+	outs, srcs := a.srcResources()
+	switch n := len(outs) + len(srcs); {
+	case n == 0:
+		return ""
+	case n > 99:
+		return "99+"
+	default:
+		return strconv.Itoa(n)
+	}
+}
+
+// srcResW is the button's width.
+func (a *App) srcResW() float32 {
+	return 2*srcResPad + tbToolIcon + srcResGap + srcResDigit*float32(len(a.srcResCount()))
 }
 
 // srcResourcesDockSlot is the button in the dock header's slot
@@ -517,15 +543,15 @@ func (a *App) srcResRight() (float32, bool) {
 // button and its 3.25 right padding, or 0 while it is empty. The tab bar
 // subtracts it before deciding what fits, as Electron's ResizeObserver
 // on the strip does; leaving it out clipped the last tab under the
-// button's count badge instead of folding it into "…".
+// button instead of folding it into "…".
 func (a *App) srcResourcesDockSlotW() float32 {
 	if a.current == "" {
 		return 0
 	}
-	if outs, srcs := a.srcResources(); len(outs)+len(srcs) == 0 {
+	if a.srcResCount() == "" {
 		return 0
 	}
-	return 22.75 + 3.25
+	return a.srcResW() + 3.25
 }
 
 func (a *App) srcResourcesDockSlot(c *ui.Context, p *theme.Palette) {
@@ -540,25 +566,24 @@ func (a *App) srcResourcesDockSlot(c *ui.Context, p *theme.Palette) {
 
 func (a *App) srcResourcesTrigger(c *ui.Context, p *theme.Palette, outs []srcOutput, srcs []srcSource) {
 	st := &a.srcS().res
-	total := len(outs) + len(srcs)
 	label := mzT("outputsSources", "Outputs & Sources")
-	b := ui.ButtonBase(c.Key("src-res-btn")).Size(22.75, 22.75).Radius(radiusMd).Justify(ui.Center).AlignItems(ui.Center).
-		Label(label).Tooltip(label).Cursor(ui.CursorPointer).Transition(colorFade(hoverDuration))
-	hot := b.Hovered() || st.open
-	o := float32(.6)
-	if hot {
-		o = 1
-		b.Background(p.Muted.Alpha(.6))
+	// A tool of the strip: its box, its icon's size and ink. The count
+	// stands beside the icon; as a pill on the corner it covered half of
+	// it (X: LockUrLep), as the dock's tabs' counts once did.
+	b := ui.ButtonBase(c.Key("src-res-btn")).Size(a.srcResW(), tbToolW).Radius(radiusMd).Justify(ui.Center).AlignItems(ui.Center).
+		Gap(srcResGap).Label(label).Tooltip(label).Cursor(ui.CursorPointer).Transition(colorFade(hoverDuration))
+	fg := p.MutedForeground
+	if b.Hovered() || st.open {
+		fg = p.Foreground
+		b.Background(p.Muted.Alpha(.7))
 	}
+	fg = fadeColor(b, fgKey{}, fg, hoverDuration)
+	top, bottom := a.tbWordsNudge(c, textXs)
 	b.Children(func() {
-		ic := ui.Icon(c, srcIcListTree).Size(15, 15).TextColor(p.MutedForeground)
-		ic.Opacity(fadeValue(ic, dimKey{}, o, hoverDuration))
-		// absolute -right-0.5 -top-0.5 min-w-[14px] rounded-full
-		// bg-primary/80 px-1 text-[9px] font-semibold leading-[14px]
-		ui.Box(c).Absolute().Right(-1.625).Top(-1.625).MinWidth(14).Height(14).Padding(0, 3.25).Radius(7).
-			Background(p.Primary.Alpha(.8)).Justify(ui.Center).AlignItems(ui.Center).IgnoreInput(true).Children(func() {
-			ui.Text(c, fmt.Sprint(total)).FontSize(9).FontWeight(600).LineHeight(14.0 / 9).TextColor(p.PrimaryForeground).Unselectable()
-		})
+		n := a.srcResCount()
+		ui.Icon(c, srcIcListTree).Size(tbToolIcon, tbToolIcon).TextColor(fg)
+		ui.Text(c, n).Width(srcResDigit*float32(len(n))).TextAlign(ui.Center).MaxLines(1).FontSize(textXs).
+			LineHeight(cvCrumbFs*cvCrumbLH/textXs).Margin(top, 0, bottom, 0).TextColor(fg).Unselectable()
 	})
 	if b.Clicked() {
 		st.open = !st.open

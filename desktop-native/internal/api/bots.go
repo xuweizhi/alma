@@ -89,6 +89,14 @@ type BotTemplate struct {
 	Model       string `json:"model,omitempty"`
 }
 
+// BotRole is a role file on the computer (a markdown agent) that a new bot
+// can start from: CreateBot's "role" names it.
+type BotRole struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"` // "user" | "plugin"
+}
+
 // BotProposal is a bot-initiated suggestion to create a new persistent bot.
 type BotProposal struct {
 	ID              string `json:"id"`
@@ -99,8 +107,29 @@ type BotProposal struct {
 		Name        string `json:"name"`
 		Slug        string `json:"slug,omitempty"`
 		Avatar      string `json:"avatar,omitempty"`
+		Color       string `json:"color,omitempty"`
 		Description string `json:"description,omitempty"`
+		Model       string `json:"model,omitempty"`
 	} `json:"input"`
+	// Application is the position it applies for; nil for a bot another bot
+	// proposed.
+	Application *BotApplication `json:"application,omitempty"`
+}
+
+// BotApplication is a position a project has open, as the bot that applies
+// for it puts it.
+type BotApplication struct {
+	Project string   `json:"project,omitempty"` // "" = no project of its own
+	Role    string   `json:"role"`
+	Title   string   `json:"title"`
+	Duties  []string `json:"duties,omitempty"`
+}
+
+// BotRecruiting is the server's look for open positions.
+type BotRecruiting struct {
+	Enabled bool   `json:"enabled"`
+	Looking bool   `json:"looking"`
+	Outcome string `json:"outcome"` // applied | none | quiet | no_model | failed
 }
 
 // BotRoomMember is a bot participating in a collaborative Bot Room.
@@ -187,6 +216,8 @@ type BotRoom struct {
 type BotsListResponse struct {
 	Bots      []BotProfile  `json:"bots"`
 	Proposals []BotProposal `json:"proposals"`
+	// Recruiting is nil from a server whose bots don't apply by themselves.
+	Recruiting *BotRecruiting `json:"recruiting"`
 	// Arranged reports whether a person put the bots in an order of their
 	// own; nil from a server that keeps none (older than 0.4.3101).
 	Arranged *bool `json:"arranged"`
@@ -210,14 +241,46 @@ func (c *Client) ListBots(ctx context.Context, includeDisabled bool) (*BotsListR
 	return &out, nil
 }
 
-func (c *Client) ListBotTemplates(ctx context.Context) ([]BotTemplate, error) {
+// BotRoleFiles is the role files a new bot can start from (none from an
+// older server).
+type BotRoleFiles struct {
+	Roles []BotRole `json:"roles"`
+	// Collections is the GitHub repositories some came from; nil from a
+	// server that can't bring role files in.
+	Collections []BotRoleCollection `json:"collections"`
+}
+
+// BotRoleCollection is a GitHub repository ("owner/repo") whose role files
+// the computer keeps.
+type BotRoleCollection struct {
+	From  string `json:"from"`
+	Count int    `json:"count"`
+}
+
+// ListBotTemplates is what a new bot can start from: the templates and the
+// role files.
+func (c *Client) ListBotTemplates(ctx context.Context) ([]BotTemplate, BotRoleFiles, error) {
 	var out struct {
 		Templates []BotTemplate `json:"templates"`
+		BotRoleFiles
 	}
-	if err := c.do(ctx, "GET", "/api/bots/templates", nil, &out); err != nil {
-		return nil, err
-	}
-	return out.Templates, nil
+	err := c.do(ctx, "GET", "/api/bots/templates", nil, &out)
+	return out.Templates, out.BotRoleFiles, err
+}
+
+// ImportBotRoles brings in the role files behind a GitHub link (or what
+// changed there since), and says what the lists are then.
+func (c *Client) ImportBotRoles(ctx context.Context, link string) (BotRoleFiles, error) {
+	var out BotRoleFiles
+	err := c.do(ctx, "POST", "/api/bots/roles/import", map[string]any{"url": link}, &out)
+	return out, err
+}
+
+// RemoveBotRoles takes a repository's role files off the computer again.
+func (c *Client) RemoveBotRoles(ctx context.Context, from string) (BotRoleFiles, error) {
+	var out BotRoleFiles
+	err := c.do(ctx, "POST", "/api/bots/roles/remove", map[string]any{"from": from}, &out)
+	return out, err
 }
 
 func (c *Client) CreateBot(ctx context.Context, body map[string]any) (*BotProfile, error) {
@@ -228,9 +291,15 @@ func (c *Client) CreateBot(ctx context.Context, body map[string]any) (*BotProfil
 	return &out, nil
 }
 
-func (c *Client) CreateBotFromTemplate(ctx context.Context, templateID string) (*BotProfile, error) {
+// CreateBotFromTemplate makes a bot of a template; what own says of it
+// (name, description, avatar, color, model) goes over the template's.
+func (c *Client) CreateBotFromTemplate(ctx context.Context, templateID string, own map[string]any) (*BotProfile, error) {
 	var out BotProfile
-	if err := c.do(ctx, "POST", "/api/bots/from-template", map[string]any{"templateId": templateID}, &out); err != nil {
+	body := map[string]any{"templateId": templateID}
+	if len(own) > 0 {
+		body["overrides"] = own
+	}
+	if err := c.do(ctx, "POST", "/api/bots/from-template", body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -325,8 +394,47 @@ func (c *Client) NewBotDM(ctx context.Context, id string) (string, error) {
 	return out.ThreadID, nil
 }
 
-func (c *Client) DecideBotProposal(ctx context.Context, id, decision string) error {
-	return c.do(ctx, "POST", "/api/bots/proposals/"+url.PathEscape(id), map[string]any{"decision": decision}, nil)
+// OpenBotChat opens another chat with the bot beside its main one, or, with
+// replace, in the place of that other chat, which goes to Archived (POST
+// /api/bots/:id/chats). One that is still empty comes back instead.
+func (c *Client) OpenBotChat(ctx context.Context, id, replace string) (string, error) {
+	var out struct {
+		ThreadID string `json:"threadId"`
+	}
+	body := map[string]any{}
+	if replace != "" {
+		body["replace"] = replace
+	}
+	if err := c.do(ctx, "POST", "/api/bots/"+url.PathEscape(id)+"/chats", body, &out); err != nil {
+		return "", err
+	}
+	return out.ThreadID, nil
+}
+
+// DecideBotProposal answers a proposal: "approve" makes the bot, with what own
+// says of it over what was proposed, and returns it; "deny" puts it away, and
+// "reopen" takes that back.
+func (c *Client) DecideBotProposal(ctx context.Context, id, decision string, own map[string]any) (*BotProfile, error) {
+	var out struct {
+		Bot *BotProfile `json:"bot"`
+	}
+	body := map[string]any{"decision": decision}
+	if len(own) > 0 {
+		body["overrides"] = own
+	}
+	if err := c.do(ctx, "POST", "/api/bots/proposals/"+url.PathEscape(id), body, &out); err != nil {
+		return nil, err
+	}
+	return out.Bot, nil
+}
+
+// LookForPositions asks the server to look now.
+func (c *Client) LookForPositions(ctx context.Context) (*BotRecruiting, error) {
+	var out BotRecruiting
+	if err := c.do(ctx, "POST", "/api/bot-recruiting/look", map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (c *Client) ListGroupTargets(ctx context.Context) (*GroupTargetsResponse, error) {

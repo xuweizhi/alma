@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 const (
 	streamPollMS    = 350    // STREAM_POLL_MS
 	agentCheckTicks = 6      // AGENT_CHECK_TICKS
+	nestedTicks     = 3      // the nested subagents, which Node has not
 	modelCheckTicks = 30     // MODEL_CHECK_TICKS
 	agyIndexTicks   = 6      // AGY_INDEX_TICKS
 	chatPingMS      = 20_000 // PING_MS
@@ -79,6 +81,10 @@ type ChatStream struct {
 
 	agentTicks, modelTicks, pathTicks int
 
+	nestedTick int
+	nested     string // JSON of the nested subagents last sent
+	nestedSaid bool
+
 	agy          bool
 	branch       string
 	agyCount     *float64
@@ -86,7 +92,7 @@ type ChatStream struct {
 	agyCopyTicks int
 	agyPending   []herdrtranscript.AgyPendingFull
 
-	// The look at agy's queue on its screen (agy_queue.go): when it was
+	// The look at the queue on the agent's screen (agy_queue.go): when it was
 	// last asked for, whether one is under way, and its end, for tests.
 	agyQueueAt     float64
 	agyQueueAsking bool
@@ -292,16 +298,17 @@ func (c *ChatStream) forgetAgent(id string) {
 
 // sendQueue replays Claude Code's queue when the file moved: messages
 // typed while the agent works wait there, and the file only changes when
-// one is added or taken. agy's stands on its screen instead.
+// one is added or taken. agy's and Codex's stand on their screens instead.
 func (c *ChatStream) sendQueue() {
-	if c.agy {
-		c.sendAgyQueue()
+	onScreen := queueOnScreen(c.t.Format) != nil
+	if onScreen {
+		c.sendScreenQueue()
 	}
 	if c.queueChecked == c.offset {
 		return
 	}
 	c.queueChecked = c.offset
-	if !c.agy {
+	if !onScreen {
 		q, err := c.t.PendingQueue()
 		if err != nil {
 			return
@@ -334,6 +341,34 @@ func (c *ChatStream) sendTodosFrom(items []*herdrtranscript.Item) {
 		c.todos = next
 		c.out(obj("type", "todos", "todos", js))
 	}
+}
+
+// sendNested sends the subagents started by subagents when they change: none
+// of it is in the transcript followed here. The look runs off the tick.
+func (c *ChatStream) sendNested() {
+	if c.t.Format != herdrtranscript.Claude {
+		return
+	}
+	c.nestedTick++
+	if c.nestedTick%nestedTicks != 1 {
+		return
+	}
+	rows, ok := nestedSubagents.Rows(c.t.Path, time.UnixMilli(int64(c.r.o.Now())), 0)
+	if !ok {
+		return
+	}
+	next := ""
+	js := herdrtranscript.NestedJS(rows)
+	if len(rows) > 0 {
+		next = jsonx.MarshalString(js)
+	}
+	first := !c.nestedSaid
+	c.nestedSaid = true
+	if next == c.nested && !(first && nestedSubagents.Had(c.t.Path)) {
+		return
+	}
+	c.nested = next
+	c.out(obj("type", "subagents", "subagents", js))
 }
 
 func (c *ChatStream) sendSettings() error {
@@ -545,6 +580,7 @@ func (c *ChatStream) read() bool {
 	if c.modelTicks%modelCheckTicks == 0 {
 		c.checkModels()
 	}
+	c.sendNested()
 	if len(c.agents) > 0 {
 		c.agentTicks++
 		if c.agentTicks%agentCheckTicks == 0 {
@@ -618,6 +654,22 @@ func (s *Service) ServeChat(ctx context.Context, pane, from string, conn ChatCon
 		conn.Close(1011, "herdr is not available")
 		return
 	}
+	// Another computer's chat is followed there (farchat.go), and in this
+	// computer's copy while its Alma can't be asked.
+	machine, own := s.farChatOn(pane)
+	var back chan struct{}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if machine != "" {
+		far, e := s.farChatOpen(ctx, machine, own, from)
+		if e == nil && far.relay(ctx, s, pane, conn) {
+			return
+		}
+		if e != nil {
+			back = make(chan struct{})
+			go s.farChatBack(ctx, machine, back)
+		}
+	}
 	c, closed := s.OpenChatStream(pane, from, func(m *jsonx.Object) { conn.Send(jsonx.Marshal(m)) })
 	if closed != nil {
 		conn.Close(closed.Code, closed.Reason)
@@ -629,6 +681,17 @@ func (s *Service) ServeChat(ctx context.Context, pane, from string, conn ChatCon
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-back:
+			far, e := s.farChatOpen(ctx, machine, own, strconv.FormatInt(c.offset, 10))
+			if e != nil {
+				go s.farChatBack(ctx, machine, back)
+				continue
+			}
+			c.Stop()
+			if !far.relay(ctx, s, pane, conn) {
+				conn.Close(1012, "The other computer went away")
+			}
 			return
 		case <-t.C:
 		}

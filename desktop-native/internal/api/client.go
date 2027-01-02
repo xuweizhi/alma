@@ -156,11 +156,13 @@ func (c *Client) doReq(ctx context.Context, method, path string, body, out any, 
 func parseAPIError(data []byte) (msg, code string) {
 	var e struct {
 		Error json.RawMessage `json:"error"`
+		Code  json.RawMessage `json:"code"` // beside a plain error
 	}
 	if json.Unmarshal(data, &e) == nil && len(e.Error) > 0 {
 		var s string
 		if json.Unmarshal(e.Error, &s) == nil && s != "" {
-			return s, ""
+			_ = json.Unmarshal(e.Code, &code)
+			return s, code
 		}
 		var obj struct {
 			Code    string `json:"code"`
@@ -556,6 +558,8 @@ type Provider struct {
 	Name    string `json:"name"`
 	Type    string `json:"type"`
 	Enabled bool   `json:"enabled"`
+	APIKey  string `json:"apiKey"`
+	BaseURL string `json:"baseURL"`
 }
 
 // Providers is GET /api/providers.
@@ -635,4 +639,14 @@ func (c *Client) SkillSuggestion(ctx context.Context, id string, accept bool, su
 		body["suggestion"] = suggestion
 	}
 	return c.do(ctx, http.MethodPost, "/api/skill-suggestions/"+url.PathEscape(id), body, nil)
+}
+
+// InstalledAgents is the coding agents this computer has, by kind ("claude",
+// "agy" …), as its own shell finds them (GET /api/herdr/agents).
+func (c *Client) InstalledAgents(ctx context.Context) ([]string, error) {
+	var out struct {
+		Installed []string `json:"installed"`
+	}
+	err := c.do(ctx, http.MethodGet, "/api/herdr/agents", nil, &out)
+	return out.Installed, err
 }

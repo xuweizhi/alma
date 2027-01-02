@@ -186,13 +186,13 @@ var botPicPickHook func() string
 var botPicExtensions = []string{"png", "jpg", "jpeg", "webp", "gif"}
 
 // botPicPick has the user pick a picture for a bot; got gets its id on the
-// UI thread once the server keeps it.
-func (a *App) botPicPick(got func(id string)) {
+// UI thread once the server keeps it. win is the window the face is in, which
+// the file dialog belongs to.
+func (a *App) botPicPick(win *mygo.Window, got func(id string)) {
 	client := a.client
 	if client == nil {
 		return
 	}
-	win := a.win
 	hook := botPicPickHook
 	go func() {
 		path := ""

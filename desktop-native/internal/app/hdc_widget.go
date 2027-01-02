@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/yetone/alma/desktop-native/internal/api"
 	"github.com/yetone/alma/desktop-native/internal/herdr"
 	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
@@ -83,6 +85,9 @@ type hdcWidgetSrc struct {
 	// there is no way there, which never reads this computer's file).
 	far bool
 	b   *herdr.ChatBackend
+	// cl asks the computer whose list the pane is in, for its routes outside
+	// herdr's, which b does not reach on a paired computer; nil is this one.
+	cl *api.Client
 }
 
 func (s hdcWidgetSrc) key() string { return s.host + "\x00" + s.machine + "\x00" + s.path }
@@ -250,23 +255,26 @@ func (a *App) hdcWidgetOwner() string {
 
 var hdcAssetAttrRe = regexp.MustCompile(`(?i)\b(src|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 
+// cardPageURL is u as a page drawn here, or a browser, may have it: without
+// the token that reaches another computer's Alma (herdr.RemoteHosts.PageURL).
+func cardPageURL(u string) string {
+	if m := fxRemoteHot.Load(); m != nil {
+		return m.PageURL(u)
+	}
+	return u
+}
+
 // hdcRewriteLocalAssets rewrites local relative/file media paths inside a
-// Herdr sent widget to the pane's host /api/cards/herdr/asset route so images
-// render inline without base64 bloat.
+// Herdr sent widget to where the pane's computer has them, so images render
+// inline without base64 bloat.
 func (a *App) hdcRewriteLocalAssets(rawHTML string, src hdcWidgetSrc) string {
-	if rawHTML == "" || src.pane == "" || src.path == "" {
+	cl := src.cl
+	if !src.far {
+		cl = a.client
+	}
+	if rawHTML == "" || src.pane == "" || src.path == "" || cl == nil || cl.Base == "" {
 		return rawHTML
 	}
-	baseURL := ""
-	if src.far && src.b != nil {
-		baseURL = strings.TrimRight(src.b.URL(""), "/")
-	} else if a.client != nil {
-		baseURL = strings.TrimRight(a.client.Base, "/")
-	}
-	if baseURL == "" {
-		return rawHTML
-	}
-	htmlDir := filepath.Dir(src.path)
 	return hdcAssetAttrRe.ReplaceAllStringFunc(rawHTML, func(m string) string {
 		sub := hdcAssetAttrRe.FindStringSubmatch(m)
 		if len(sub) < 4 {
@@ -289,14 +297,76 @@ func (a *App) hdcRewriteLocalAssets(rawHTML string, src hdcWidgetSrc) string {
 				v = u.Path
 			}
 		}
-		ref := v
-		if !filepath.IsAbs(ref) {
-			ref = filepath.Join(htmlDir, filepath.FromSlash(ref))
+		u := hdcAssetURL(cl, src, v)
+		if u == "" {
+			return m
 		}
-		u := baseURL + "/api/cards/herdr/asset?pane=" + url.QueryEscape(src.pane) +
-			"&path=" + url.QueryEscape(src.path) + "&ref=" + url.QueryEscape(ref)
-		return attr + "=" + quote + u + quote
+		return attr + "=" + quote + cardPageURL(u) + quote
 	})
+}
+
+// hdcAssetURL is the address of the file ref that the page src names, asked
+// of cl: as the page itself is read, by the server whose mesh its machine is
+// in (whether or not that machine has an Alma), or by the pane's own.
+func hdcAssetURL(cl *api.Client, src hdcWidgetSrc, ref string) string {
+	base := strings.TrimRight(cl.Base, "/")
+	if src.machine != "" {
+		if !strings.HasPrefix(ref, "/") {
+			ref = path.Dir(src.path) + "/" + ref
+		}
+		if ref = path.Clean(ref); !hdcAssetAllowed(src.path, ref) {
+			return ""
+		}
+		return hdMachFileURL(cl, src.machine, ref)
+	}
+	switch {
+	case !src.far && !filepath.IsAbs(ref):
+		ref = filepath.Join(filepath.Dir(src.path), filepath.FromSlash(ref))
+	case src.far && !rcIsAbs(ref): // in the other computer's own way
+		ref = rcJoin(strings.TrimSuffix(src.path, rcBase(src.path)), ref)
+	}
+	return base + "/api/cards/herdr/asset?pane=" + url.QueryEscape(src.pane) +
+		"&path=" + url.QueryEscape(src.path) + "&ref=" + url.QueryEscape(ref)
+}
+
+// hdcAssetAllowed is what /api/cards/herdr/asset serves a page (server-go
+// internal/cards), for a machine's files, which are read by a route that
+// serves any: media beside the page or under it, or in /tmp.
+func hdcAssetAllowed(page, ref string) bool {
+	switch strings.ToLower(path.Ext(ref)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".webm":
+	default:
+		return false
+	}
+	for _, dir := range []string{path.Dir(path.Clean(page)), "/tmp", "/private/tmp"} {
+		if strings.HasPrefix(ref, strings.TrimSuffix(dir, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// hdcOwnPane is sel's pane as its own computer names it: a list that has a
+// machine's panes among its own puts the machine's name in them.
+func hdcOwnPane(sel *hdcSel) string {
+	if sel.Machine != "" {
+		if id, ok := strings.CutPrefix(sel.Pane.ID, "hc:"+sel.Machine+"/"); ok {
+			return "hc:" + id
+		}
+	}
+	return sel.Pane.ID
+}
+
+// hdcListClient asks the computer whose list sel is in, nil when it can't.
+func (a *App) hdcListClient(sel *hdcSel) *api.Client {
+	c, err := a.artHdHostClient(a.artSFor(true), sel)
+	if err != nil {
+		return nil
+	}
+	if c == nil {
+		return a.client
+	}
+	return c
 }
 
 // hdcWidget draws the page s sent, or, while another computer's is on its
@@ -309,11 +379,14 @@ func (a *App) hdcWidget(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, s hdcSen
 		a.hdcWidgetNote(c, p, key, ps.sel, s, state)
 		return
 	}
+	if src.far {
+		src.cl = a.hdcListClient(ps.sel)
+	}
 	rewritten := a.hdcRewriteLocalAssets(html, src)
 	st := a.bpg()
 	in := st.inputs[key]
-	if in == nil || in.html != rewritten || in.title != s.title {
-		in = &bpgInput{title: s.title, html: rewritten}
+	if in == nil || in.html != rewritten || in.title != s.caption {
+		in = &bpgInput{title: s.caption, html: rewritten}
 		st.inputs[key] = in
 	}
 	prompt := func(text string) {
@@ -329,9 +402,9 @@ func (a *App) hdcWidget(c *ui.Context, p *theme.Palette, ps *hdcPaneSt, s hdcSen
 		herdrPane: src.pane,
 		herdrPath: s.path,
 	}
-	if src.far && src.b != nil {
-		meta.herdrBase = strings.TrimRight(src.b.URL(""), "/")
-		meta.herdrHTTP = src.b.HTTP
+	if src.far {
+		meta.herdrPane = hdcOwnPane(ps.sel)
+		meta.far, meta.computer, meta.owner = true, ps.sel.computerName(), a.hdcOwner(ps.sel)
 	}
 	ui.Column(c.Key(key)).FillWidth().Children(func() {
 		a.bpWidgetWithMeta(c, p, key, in, false, "hdc:"+ps.key, prompt, meta)
@@ -364,9 +437,9 @@ func (a *App) hdcWidgetNote(c *ui.Context, p *theme.Palette, key string, sel *hd
 		text = i18n.T("herdr.widget.failed", "Couldn't get {{name}} from {{computer}}", "name", name, "computer", computer)
 	}
 	ui.Column(c.Key(key)).FillWidth().MaxWidth(440).Margin(9.75, 0).Children(func() {
-		if s.title != "" {
+		if s.caption != "" {
 			ui.Column(c).Margin(0, 0, 16.25, 0).Padding(0, 3.25).Children(func() {
-				ui.Text(c, s.title).FontSize(13).LineHeight(19.5 / 13).FontWeight(600).TextColor(p.Foreground)
+				ui.Text(c, s.caption).FontSize(13).LineHeight(19.5 / 13).FontWeight(600).TextColor(p.Foreground)
 			})
 		}
 		// A page here that is too big still opens in its app, as a file

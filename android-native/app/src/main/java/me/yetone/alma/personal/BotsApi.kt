@@ -127,6 +127,72 @@ data class BotChannelBinding(
     }
 }
 
+/** A role file on the computer (a markdown agent, ~/.claude/agents and the
+ *  like) that a new bot can start from: [createBot]'s "role" names it. */
+data class BotRole(
+    /** The file's own name, a plugin's as "plugin:name". */
+    val file: String,
+    /** The name a bot takes from it. */
+    val name: String,
+    val summary: String,
+) {
+    companion object {
+        fun from(j: JsonValue): BotRole? {
+            val file = j["name"]?.string?.takeIf { it.isNotEmpty() } ?: return null
+            return BotRole(
+                file = file,
+                name = if (j["source"]?.string == "plugin") file.substringAfter(':') else file,
+                summary = j["description"]?.string.orEmpty(),
+            )
+        }
+
+        /** The ones that match a search: names first. */
+        fun matching(search: String, roles: List<BotRole>): List<BotRole> {
+            val q = search.trim()
+            if (q.isEmpty()) return roles
+            val (named, rest) = roles.partition { it.file.contains(q, ignoreCase = true) }
+            return named + rest.filter { it.summary.contains(q, ignoreCase = true) }
+        }
+
+        /** The repository ("owner/repo") a GitHub link in the search is for;
+         *  null for any other text. */
+        fun repository(search: String): String? {
+            val s = search.trim()
+            val u = runCatching { java.net.URI(if ("://" in s) s else "https://$s") }.getOrNull() ?: return null
+            if (u.host?.lowercase() !in setOf("github.com", "www.github.com", "raw.githubusercontent.com")) return null
+            val parts = u.path.orEmpty().split('/').filter { it.isNotEmpty() }
+            val repo = parts.getOrNull(1)?.removeSuffix(".git")?.takeIf { it.isNotEmpty() } ?: return null
+            return "${parts[0]}/$repo"
+        }
+    }
+}
+
+/** The role files a new bot can start from, and the GitHub repositories
+ *  ("owner/repo") some came from. */
+data class BotRoleFiles(
+    val roles: List<BotRole> = emptyList(),
+    /** Null from a computer whose Alma can't bring role files in. */
+    val repositories: List<String>? = null,
+) {
+    fun has(repository: String): Boolean = repositories.orEmpty().any { it.equals(repository, ignoreCase = true) }
+
+    companion object {
+        fun from(j: JsonValue?): BotRoleFiles = BotRoleFiles(
+            j?.get("roles")?.array.orEmpty().mapNotNull { BotRole.from(it) },
+            j?.get("collections")?.array?.mapNotNull { it["from"]?.string },
+        )
+
+        /** Why a link brought nothing in. */
+        fun reason(e: Throwable): String = when ((e as? ApiError)?.status) {
+            404 -> "GitHub has no public repository or branch at this link"
+            413 -> "Too many role files at once. Link to one of the folders instead."
+            422 -> "No role files behind this link"
+            502 -> "GitHub can’t be reached"
+            else -> e.message.orEmpty()
+        }
+    }
+}
+
 data class BotTemplate(
     val id: String,
     val name: String,
@@ -163,6 +229,9 @@ data class BotProposal(
     val soul: String?,
     val proposedByBotId: String?,
     val status: String,
+    val model: String? = null,
+    /** What it applies for; null for a bot another bot proposed. */
+    val application: BotApplication? = null,
 ) {
     companion object {
         fun from(j: JsonValue): BotProposal? {
@@ -179,6 +248,8 @@ data class BotProposal(
                 soul = inp["soul"]?.string ?: j["soul"]?.string,
                 proposedByBotId = j["proposedByBotId"]?.string,
                 status = j["status"]?.string ?: "pending",
+                model = (inp["model"]?.string ?: j["model"]?.string)?.takeIf { it.isNotEmpty() },
+                application = j["application"]?.let { BotApplication.from(it) },
             )
         }
     }
@@ -381,7 +452,7 @@ data class BotRoom(
             val threadId = j["threadId"]?.string ?: return null
             return BotRoom(
                 threadId = threadId,
-                title = j["title"]?.string ?: "Bot Room",
+                title = j["title"]?.string ?: L10n.tr("Bot Room"),
                 description = j["description"]?.string ?: "",
                 mode = j["mode"]?.string ?: "lead",
                 maxConsecutiveTurns = j["maxConsecutiveTurns"]?.int ?: 8,
@@ -410,13 +481,16 @@ data class BotsOverviewPayload(
     /** Whether the bots stand in an order a person gave them. Null from a
      *  computer that can't be given one. */
     val arranged: Boolean? = null,
+    /** Null from a computer whose Alma doesn't look for open positions. */
+    val recruiting: BotRecruiting? = null,
 )
 
 data class RoomsPayload(val rooms: List<BotRoom>, val raw: JsonValue)
 
 data class BotDetailPayload(
     val bot: BotProfile,
-    val soul: String,
+    /** Null when the computer couldn't read it: never shown as an empty one. */
+    val soul: String?,
     /** The bot's own USER.md, "" when it reads the owner's; null when it
      *  can't have one (the default bot, or an older server). */
     val user: String?,
@@ -446,7 +520,7 @@ suspend fun AlmaApi.botsOverview(): BotsOverviewPayload? {
             templates = tr.json?.get("templates")?.array.orEmpty().mapNotNull { BotTemplate.from(it) }
         }
     }
-    return BotsOverviewPayload(bots, templates, proposals, JsonValue.Arr(list), j["arranged"]?.bool)
+    return BotsOverviewPayload(bots, templates, proposals, JsonValue.Arr(list), j["arranged"]?.bool, j["recruiting"]?.let { BotRecruiting.from(it) })
 }
 
 /** An answer without the list it was asked for is no empty list. */
@@ -455,18 +529,32 @@ private fun unreadableBots() = ApiError(500, L10n.tr("The computer's answer coul
 suspend fun AlmaApi.botDetail(id: String): BotDetailPayload {
     val j = check(backend.get("/api/bots/${encodeSeg(id)}")).json
     val bot = (j?.get("bot") ?: j)?.let { BotProfile.from(it) } ?: throw ApiError(500, "Bad bot payload")
-    val soul = j?.get("soul")?.string ?: ""
+    val soul = j?.get("soul")?.string
     val groups = j?.get("groups")?.array.orEmpty().mapNotNull { BotGroupMembership.from(it) }
     return BotDetailPayload(bot, soul, j?.get("user")?.string, groups)
 }
+
+/** The role files a new bot can start from; none from an older server. */
+suspend fun AlmaApi.botRoles(): BotRoleFiles = BotRoleFiles.from(check(backend.get("/api/bots/templates")).json)
+
+/** Brings the role files behind a GitHub link to the computer, or what
+ *  changed there since; answers with what there is then. */
+suspend fun AlmaApi.importBotRoles(link: String): BotRoleFiles =
+    BotRoleFiles.from(check(backend.post("/api/bots/roles/import", JsonValue.of("url" to link))).json)
+
+/** Takes a repository's role files off the computer again. */
+suspend fun AlmaApi.removeBotRoles(repository: String): BotRoleFiles =
+    BotRoleFiles.from(check(backend.post("/api/bots/roles/remove", JsonValue.of("from" to repository))).json)
 
 suspend fun AlmaApi.createBot(body: JsonValue): BotProfile {
     val j = check(backend.post("/api/bots", body)).json
     return j?.let { BotProfile.from(it) } ?: throw ApiError(500, "Bad bot payload")
 }
 
-suspend fun AlmaApi.createBotFromTemplate(templateId: String): BotProfile {
-    val j = check(backend.post("/api/bots/from-template", JsonValue.of("templateId" to templateId))).json
+/** [own]: what was filled in on the page in the place of the template's. */
+suspend fun AlmaApi.createBotFromTemplate(templateId: String, own: Map<String, JsonValue> = emptyMap()): BotProfile {
+    val body = JsonValue.Obj(own + ("templateId" to JsonValue.Str(templateId)))
+    val j = check(backend.post("/api/bots/from-template", body)).json
     return j?.let { BotProfile.from(it) } ?: throw ApiError(500, "Bad bot payload")
 }
 
@@ -504,9 +592,25 @@ suspend fun AlmaApi.newBotDM(id: String): String {
     return j?.get("threadId")?.string?.takeIf { it.isNotEmpty() } ?: throw ApiError(500, "Missing DM threadId")
 }
 
-suspend fun AlmaApi.decideBotProposal(id: String, approve: Boolean) {
-    check(backend.post("/api/bots/proposals/${encodeSeg(id)}", JsonValue.of("decision" to if (approve) "approve" else "deny")))
+/** One more chat with the bot, or a fresh one in the place of [replacing] (BotTopics). */
+suspend fun AlmaApi.openBotChat(id: String, replacing: String?): String {
+    val body = if (replacing != null) JsonValue.of("replace" to replacing) else JsonValue.Obj(emptyMap())
+    val j = check(backend.post("/api/bots/${encodeSeg(id)}/chats", body)).json
+    return j?.get("threadId")?.string?.takeIf { it.isNotEmpty() } ?: throw ApiError(500, "Missing threadId")
 }
+
+/** approve, deny, or reopen (a "not needed" taken back). Answers with the
+ *  bot that was hired. */
+suspend fun AlmaApi.decideBotProposal(id: String, decision: String, overrides: Map<String, JsonValue> = emptyMap()): BotProfile? {
+    val body = buildMap<String, JsonValue> {
+        put("decision", JsonValue.Str(decision))
+        if (overrides.isNotEmpty()) put("overrides", JsonValue.Obj(overrides))
+    }
+    return check(backend.post("/api/bots/proposals/${encodeSeg(id)}", JsonValue.Obj(body))).json?.get("bot")?.let { BotProfile.from(it) }
+}
+
+suspend fun AlmaApi.lookForPositions(): BotRecruiting? =
+    check(backend.post("/api/bot-recruiting/look", JsonValue.Obj(emptyMap()))).json?.let { BotRecruiting.from(it) }
 
 suspend fun AlmaApi.groupTargets(): GroupTargetsPayload {
     val r = backend.get("/api/groups/targets")

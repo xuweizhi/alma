@@ -32,7 +32,7 @@ func TestW6DiffMemoryBounded(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Fill().Background(paletteLight.Background).Children(func() {
 			k := shown % diffs
-			a.w6Diff(c, paletteLight, fmt.Sprintf("mem-%d", k), text(300, k), text(305, k+1), "main.go", 1)
+			a.w6DiffChanges(c, paletteLight, fmt.Sprintf("mem-%d", k), []hdcChange{{old: text(300, k), new: text(305, k+1), at: diffAt{line: 1}}}, w6DiffOpts{path: "main.go"})
 		})
 	}, 700, 520)
 	peak := 0

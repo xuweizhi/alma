@@ -212,4 +212,83 @@ final class HerdrFleetTests: XCTestCase {
         // One computer listed alone keeps every terminal.
         XCTAssertEqual(AgentFleet([.init(id: "mac", title: "Mac mini", model: here, scope: nil)]).snapshot.panes.count, 1)
     }
+
+    // MARK: One computer picked in the list's filter
+
+    /// The Mac alone, as picked: the Studio is paired but not listed.
+    private static func alone(_ raw: JSONValue, without cores: Set<String>, scope: String? = nil) -> AgentFleet {
+        var fleet = AgentFleet([.init(id: "mac", title: "Mac mini", model: meshModel(raw, live: true), scope: scope)])
+        fleet.elsewhere = cores
+        return fleet
+    }
+
+    func testOneComputerPickedListsItsOwnChats() {
+        let many = Self.meshFleet()
+        XCTAssertEqual(many.members.map(\.model.core), ["A", "B"])
+        for scope in [nil, "mac-id"] as [String?] {
+            var fleet = AgentFleet([.init(id: "mac", title: "Mac mini", model: many.members[0].model, scope: scope)])
+            XCTAssertEqual(fleet.snapshot.panes.count, 3, "nothing else is paired")
+            fleet.elsewhere = ["B"]
+            let snap = fleet.snapshot
+            let id = { HerdrScope.scoped($0, scope) }
+            XCTAssertEqual(snap.panes.map(\.id), [id("hc:t3")])
+            XCTAssertEqual(snap.tabs.map(\.id), [id("hc:ta3")])
+            XCTAssertEqual(snap.workspaces.map(\.id), [id("hc:alma")], "the Studio's workspace goes with its last chat")
+            XCTAssertEqual(snap.workspaces.first?.tabCount, 1)
+            XCTAssertTrue(fleet.needsYou.isEmpty, "the Studio's question waits on the Studio")
+            XCTAssertTrue(fleet.doneUnread.isEmpty)
+        }
+        // The Studio picked: its own two, which carry no machine's name.
+        var studio = AgentFleet([.init(id: "studio-id", title: "Studio", model: many.members[1].model, scope: "studio-id")])
+        studio.elsewhere = ["A"]
+        XCTAssertEqual(studio.snapshot.panes.count, 2)
+        XCTAssertEqual(studio.needsYou.map(\.id), [HerdrScope.scoped("hc:t9", "studio-id")])
+    }
+
+    func testTheOtherComputerAwayIsStillLeftOut() {
+        let many = Self.meshFleet(studioLive: false)
+        XCTAssertEqual(many.members[1].model.core, "B", "as its last list said")
+        // Its herdr stopped: the list is empty, the core is remembered.
+        many.members[1].model.devShow(.object(["workspaces": .array([]), "tabs": .array([]), "panes": .array([])]), live: true)
+        XCTAssertEqual(many.members[1].model.core, "B")
+    }
+
+    func testOneComputerPickedKeepsWhatIsOnlyThere() {
+        func pane(_ id: String, _ tab: String, _ terminal: String, _ core: String, parent: String? = nil) -> JSONValue {
+            var p: [String: JSONValue] = ["pane_id": .string(id), "workspace_id": "hc:w", "tab_id": .string(tab), "terminal_id": .string(terminal),
+                                          "machine_id": .string(core), "agent": "claude", "agent_status": "working"]
+            if let parent { p["parent_pane_id"] = .string(parent) }
+            return .object(p)
+        }
+        func tab(_ id: String, _ ws: String = "hc:w") -> JSONValue { .object(["tab_id": .string(id), "workspace_id": .string(ws), "label": "", "agent_status": "working"]) }
+        let raw = JSONValue.object([
+            "workspaces": .array([
+                .object(["workspace_id": "hc:w", "label": "alma", "tab_count": 7]),
+                .object(["workspace_id": "hc:empty", "label": "notes", "machine": "box", "tab_count": 0]),
+                .object(["workspace_id": "hc:mine", "label": "notes", "tab_count": 0]),
+            ]),
+            "tabs": .array(["own", "theirs", "mixed", "kid", "grandkid", "pc", "old"].map { tab($0) }),
+            "panes": .array([
+                pane("hc:t1", "own", "t1", "A"),
+                pane("hc:box/t1", "theirs", "box/t1", "B"),
+                // Split: this Mac's own beside the Studio's.
+                pane("hc:t2", "mixed", "t2", "A"), pane("hc:box/t2", "mixed", "box/t2", "B"),
+                // Started there by this Mac's own chat, and one more by that.
+                pane("hc:box/t3", "kid", "box/t3", "B", parent: "hc:t1"),
+                pane("hc:box/t4", "grandkid", "box/t4", "B", parent: "hc:box/t3"),
+                // A computer that isn't paired, and an Alma that doesn't say.
+                pane("hc:pc/t1", "pc", "pc/t1", "C"),
+                pane("hc:box/t5", "old", "box/t5", ""),
+            ]),
+        ])
+        let fleet = Self.alone(raw, without: ["B"])
+        let snap = fleet.snapshot
+        XCTAssertEqual(snap.tabs.map(\.id), ["own", "mixed", "kid", "grandkid", "pc", "old"])
+        XCTAssertEqual(snap.panes.count, 7, "only the Studio's own chat went")
+        XCTAssertEqual(fleet.mirrored, ["hc:box/t1"])
+        XCTAssertEqual(snap.workspaces.map(\.id), ["hc:w", "hc:mine"], "an empty one on the Studio goes too, this Mac's stays")
+        XCTAssertEqual(fleet.swarmUnder(in: snap), ["kid": "own", "grandkid": "own"])
+        // No other computer's core known: as it came.
+        XCTAssertEqual(Self.alone(raw, without: []).snapshot.panes.count, 8)
+    }
 }

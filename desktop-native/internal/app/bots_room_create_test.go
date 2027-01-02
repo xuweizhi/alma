@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,12 +18,13 @@ import (
 )
 
 type roomCreateRig struct {
-	a    *App
-	tt   *ui.Tester
-	ch   chan func()
-	mu   sync.Mutex
-	seen []string // "METHOD path body"
-	fail string   // this request is refused
+	a     *App
+	tt    *ui.Tester
+	ch    chan func()
+	mu    sync.Mutex
+	seen  []string // "METHOD path body"
+	fail  string   // this request is refused
+	roles string   // what a change to the role files answers: "<status> <body>"
 }
 
 func newRoomCreateRig(t *testing.T, dark bool) *roomCreateRig {
@@ -41,7 +43,7 @@ func newRoomCreateRig(t *testing.T, dark bool) *roomCreateRig {
 		if q.Method != http.MethodGet {
 			r.seen = append(r.seen, q.Method+" "+q.URL.Path+" "+string(body))
 		}
-		fail := r.fail
+		fail, roles := r.fail, r.roles
 		r.mu.Unlock()
 		if fail == q.Method+" "+q.URL.Path {
 			w.WriteHeader(500)
@@ -51,6 +53,11 @@ func newRoomCreateRig(t *testing.T, dark bool) *roomCreateRig {
 		switch q.Method + " " + q.URL.Path {
 		case "POST /api/bots", "POST /api/bots/from-template":
 			w.Write([]byte(`{"id":"b9","slug":"noa","name":"Noa","enabled":true}`))
+		case "POST /api/bots/roles/import", "POST /api/bots/roles/remove":
+			code, out, _ := strings.Cut(roles, " ")
+			n, _ := strconv.Atoi(code)
+			w.WriteHeader(n)
+			w.Write([]byte(out))
 		case "POST /api/rooms/rm1/members":
 			w.Write([]byte(room(`,{"botId":"b9","slug":"noa","name":"Noa","enabled":true}`)))
 		default:
@@ -72,7 +79,7 @@ func newRoomCreateRig(t *testing.T, dark bool) *roomCreateRig {
 	own := "p1:sonnet"
 	a.bots.rooms = []api.BotRoom{rm}
 	a.bots.bots = []api.BotProfile{{ID: "b1", Slug: "ava", Name: "Ava", Model: &own, Enabled: true}, {ID: "b2", Slug: "kit", Name: "Kit", Enabled: true}}
-	a.bots.templates = []api.BotTemplate{{ID: "designer", Name: "Designer"}, {ID: "writer", Name: "Writer"}}
+	a.bots.templates = []api.BotTemplate{{ID: "designer", Name: "Designer", Description: "Draws the screens"}, {ID: "writer", Name: "Writer"}}
 	a.models = []api.Model{{ID: "p1:sonnet", Name: "Sonnet"}, {ID: "p1:mini", Name: "Mini"}, {ID: "p2:big", Name: "Big"}}
 	a.defaultModel = "p1:mini"
 	p := theme.Light()
@@ -82,6 +89,7 @@ func newRoomCreateRig(t *testing.T, dark bool) *roomCreateRig {
 	r.tt = ui.NewTester(func(c *ui.Context) {
 		ui.Column(c).Grow(1).Background(p.Background).Children(func() {
 			a.botRoomBanner(c, p, &threadState{id: "rm1"})
+			a.sbConfirms(c, p) // the window's dialogs, the new bot's among them
 		})
 	}, 860, 560)
 	r.tt.SetScale(2)
@@ -156,7 +164,7 @@ func TestRoomCreatesABotThatJoins(t *testing.T) {
 	r.tt.Type("Noa")
 	r.frames(2)
 	r.create()
-	r.until(t, "the dialog closes", func() bool { return !r.a.bots.roomCreate.open })
+	r.until(t, "the dialog closes", func() bool { return !r.a.bots.create.open })
 	if s := r.sent("POST /api/bots "); len(s) != 1 || !strings.Contains(s[0], `"Noa"`) {
 		t.Fatalf("created %q", s)
 	}
@@ -182,17 +190,25 @@ func TestRoomCreateRefused(t *testing.T) {
 	r.tt.Type("Noa")
 	r.frames(2)
 	r.create()
-	r.until(t, "the refusal shows", func() bool { return r.a.bots.roomCreate.err != "" })
+	r.until(t, "the refusal shows", func() bool { return r.a.bots.create.err != "" })
 	r.frames(2)
 	artThumbShot(t, r.tt, "room-create-dark")
-	if rc := &r.a.bots.roomCreate; !rc.open || rc.busy || rc.name != "Noa" {
+	if rc := &r.a.bots.create; !rc.open || rc.busy || rc.name != "Noa" {
 		t.Fatalf("after a refusal: open %v busy %v name %q", rc.open, rc.busy, rc.name)
 	}
 	r.mu.Lock()
 	r.fail = "POST /api/rooms/rm1/members"
 	r.mu.Unlock()
 	r.tt.Click("Designer")
-	r.until(t, "the dialog closes", func() bool { return !r.a.bots.roomCreate.open })
+	r.frames(2)
+	if len(r.sent("POST /api/bots/from-template")) != 0 {
+		t.Fatal("a template made its bot before Create was pressed")
+	}
+	if rc := &r.a.bots.create; rc.name != "Noa" || rc.desc == "" {
+		t.Fatalf("the template filled in name %q role %q over what was typed", rc.name, rc.desc)
+	}
+	r.create()
+	r.until(t, "the dialog closes", func() bool { return !r.a.bots.create.open })
 	if s := r.sent("POST /api/bots/from-template"); len(s) != 1 || !strings.Contains(s[0], `"designer"`) {
 		t.Fatalf("created %q", s)
 	}

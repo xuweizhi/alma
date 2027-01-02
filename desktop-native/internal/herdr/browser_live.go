@@ -35,8 +35,10 @@ type BrowserLiveState struct {
 	Error         string
 	Tabs          []BrowserTab
 	ActiveID      string
-	// Sound: the tab has played something since it was shown. Muted: not here.
+	// Sound: the tab has played something since it was shown. Muted: not
+	// here. Volume is how loud it is here, 0 to 1.
 	Sound, Muted bool
+	Volume       float64
 }
 
 // BrowserLive is one remote Chrome tab while shown.
@@ -55,7 +57,7 @@ type BrowserLive struct {
 
 // NewBrowserLive connects to tab of b's Chrome.
 func NewBrowserLive(b *Backend, tab int, onChange func()) *BrowserLive {
-	l := &BrowserLive{st: BrowserLiveState{Phase: ScreenConnecting}, onChange: onChange}
+	l := &BrowserLive{st: BrowserLiveState{Phase: ScreenConnecting, Volume: 1}, onChange: onChange}
 	l.sock.Store(newLiveSocket(b, "/ws/chrome?ack=1&audio=1&tab="+strconv.Itoa(tab), l.receive, l.dropped))
 	return l
 }

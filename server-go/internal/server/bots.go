@@ -26,6 +26,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/msgtree"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/personal"
+	"github.com/yetone/alma/server-go/internal/providers"
 	"github.com/yetone/alma/server-go/internal/store"
 	"github.com/yetone/alma/server-go/internal/threadshttp"
 	"github.com/yetone/alma/server-go/internal/toolgen"
@@ -110,6 +111,7 @@ func (s *Server) initBots(ths *threadshttp.Service, gen *toolgen.Service) {
 		if cur := s.Personal.Current(); cur != nil {
 			cur.OnRunFinished = onFinished
 		}
+		s.Personal.OnMainSet = s.mainSetForBots
 	}
 
 	bots.Register(s.Registry, bots.RoutesDeps{
@@ -117,9 +119,31 @@ func (s *Server) initBots(ths *threadshttp.Service, gen *toolgen.Service) {
 		EnsureDMThread: func(ctx context.Context, bot *bots.BotProfile) (string, error) {
 			return s.ensureBotDMThread(ctx, bot)
 		},
+		SayInDM: func(ctx context.Context, bot *bots.BotProfile, text string) {
+			if bot.DmThreadID != nil {
+				who := reg.AuthorOf(bot)
+				host.PostRoomMessage(ctx, *bot.DmThreadID, text, &who, nil, "bot_hired")
+			}
+		},
+		Recruiting: func() any {
+			if s.recruits == nil {
+				return nil
+			}
+			return s.recruits.Status()
+		},
+		FetchURL: func(ctx context.Context, url string) (int, []byte, error) {
+			ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+			defer cancel()
+			res, err := providers.NetRequestAbortable(ctx, s.DB, s.systemProxy, "GET", url, nil, nil)
+			if err != nil {
+				return 0, nil, err
+			}
+			return res.Status, res.Body, nil
+		},
 		MainThreadID:  s.mainThreadForBots,
 		NewDMThread:   s.newBotChat,
 		PastDMThreads: s.pastBotChats,
+		OpenChat:      s.openBotChat,
 		ConsultBot: func(ctx context.Context, target *bots.BotProfile, question, callerLabel string) (string, error) {
 			return s.consultBot(ctx, gen, target, question, callerLabel)
 		},
@@ -197,6 +221,22 @@ func (s *Server) mainThreadForBots(ctx context.Context) string {
 		return ""
 	}
 	return s.Personal.MainThreadID(ctx)
+}
+
+// mainSetForBots moves Alma's bot to the conversation just made her main
+// one, and says so: clients offer /new by the bot's chat they have in hand,
+// and kept the one before until they read the bots again.
+func (s *Server) mainSetForBots(ctx context.Context, threadID string) {
+	if s.Bots == nil || s.Bots.Registry == nil || threadID == "" {
+		return
+	}
+	bot, err := s.Bots.Registry.GetDefaultBot(ctx)
+	if err == nil && bot != nil {
+		_, err = s.Bots.Registry.UpdateBot(ctx, bot.ID, bots.UpdateBotInput{DmThreadID: &threadID})
+	}
+	if err != nil {
+		log.Printf("[Bots] Alma's bot stays with the chat before %s: %v", threadID, err)
+	}
 }
 
 // attachPersonalBotsHook wires personal.Agent.OnRunFinished to cascade Bot Room
@@ -611,6 +651,29 @@ func (s *Server) resolveTurnBot(ctx context.Context, threadID, explicitBotID, ex
 	return nil, roomID
 }
 
+// botAuthorByID returns the botAuthor JSON object for an explicit botID
+// (nil for unknown or default Alma). Used when a Bot Room or Bot DM notice
+// speaks as a specific bot.
+func (s *Server) botAuthorByID(ctx context.Context, botID string) *jsonx.Object {
+	if s.Bots == nil || botID == "" || botID == bots.DefaultBotID {
+		return nil
+	}
+	bot, _ := s.Bots.Registry.GetBot(ctx, botID)
+	if bot == nil || bot.IsDefault {
+		return nil
+	}
+	a := s.Bots.Registry.AuthorOf(bot)
+	o := jsonx.NewObject()
+	o.Set("botId", a.BotID)
+	o.Set("slug", a.Slug)
+	o.Set("name", a.Name)
+	if a.Avatar != nil && *a.Avatar != "" {
+		o.Set("avatar", *a.Avatar)
+	}
+	o.Set("color", a.Color)
+	return o
+}
+
 // botAuthorForThread returns the botAuthor JSON object to stamp on assistant
 // messages and thread_generating broadcasts (nil for plain default-Alma turns).
 func (s *Server) botAuthorForThread(ctx context.Context, threadID string) *jsonx.Object {
@@ -730,6 +793,7 @@ func botIdentityPrompt(bot *bots.BotProfile, memDir string) string {
 		"- Search your memory with `alma bot memory " + bot.Slug + " search \"<query>\"` (your files, the memories your conversations left, and the best matches from your own chats); `alma people` reads and writes your own people profiles.",
 		"- Chat history: when the answer depends on something said before and not in front of you — a past decision, who said what, a number or name agreed earlier, old context for a task — search it by keyword instead of guessing: `alma messages search \"<words>\" --bot " + bot.Slug + "` (your own chats; drop --bot to search every chat), `--sort time` for the newest first (default: best match), `--since 7d` / `--until 2026-12-01` for a time range, then `alma thread messages <threadId>` to read around a hit. Not for things already in this conversation.",
 		"- YOUR OWN ROUTINES: `alma bot routines " + bot.Slug + "` lists them. To schedule work for yourself, run `alma cron add <name> <at|every|cron> <schedule> --prompt \"...\" --bot " + bot.Slug + "`; each run wakes you and its result is posted in your DM (add `--deliver-to <chatId> --delivery-platform <platform>` to post it in one of your bound channels instead).",
+		"- CODING TASKS IN HERDR: When you hand coding work to herdr (`alma herdr new` / `alma herdr send`), Alma automatically follows that herdr chat for you and wakes you when it stops so you can drive it to completion. If the coding agent hits a long usage limit, gets logged out, or is banned, Alma automatically hands it off to an available backup account/agent (or you can trigger it with `alma herdr handoff --pane <pane>`). Whenever your reply mentions a herdr chat, make sure its card is printed in that same turn (`alma herdr card --pane <pane>` if `new`/`send`/`handoff` didn't already print it).",
 	}
 	if bot.Description != "" {
 		lines = append(lines, "- Specialty: "+bot.Description)
@@ -1201,17 +1265,39 @@ func extractTextParts(msg *jsonx.Object) string {
 		return ""
 	}
 	parts, _ := msg.Val("parts").([]any)
-	var xs []string
+	var xs, completions []string
 	for _, p := range parts {
 		po, _ := jsonx.AsObject(p)
-		if po == nil || po.Val("type") != "text" {
+		if po == nil {
+			continue
+		}
+		// A Gemini-type model ends through AttemptCompletion and writes its
+		// answer there: with the text parts alone a room got the opening line,
+		// or nothing at all (postmortem 822).
+		if r := personal.CompletionResult(po); r != "" && !personal.IsQuietRunReply(r) {
+			completions = append(completions, r)
+			continue
+		}
+		if po.Val("type") != "text" {
 			continue
 		}
 		if s, ok := po.Val("text").(string); ok && strings.TrimSpace(s) != "" {
 			xs = append(xs, s)
 		}
 	}
-	return strings.TrimSpace(xmas.Strip(strings.Join(xs, "\n")))
+	text := strings.TrimSpace(xmas.Strip(strings.Join(xs, "\n")))
+	if len(completions) == 0 {
+		return text
+	}
+	// The last one is the answer; an earlier one was taken back by the model.
+	answer := strings.TrimSpace(xmas.Strip(completions[len(completions)-1]))
+	switch {
+	case answer == "" || strings.Contains(text, answer):
+		return text
+	case text == "" || personal.IsQuietRunReply(text):
+		return answer
+	}
+	return text + "\n\n" + answer
 }
 
 func (h *serverBotHost) RecentTranscript(ctx context.Context, threadID string, limit int) string {

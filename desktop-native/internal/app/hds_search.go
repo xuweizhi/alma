@@ -1,8 +1,8 @@
 package app
 
 // How an agent's chat is found by name: every word typed is somewhere in its
-// title, latest task, workspace, agent or folder. The search itself is the
-// palette's (palette_agents.go).
+// title, latest task, terminal's title, workspace, agent or folder. The
+// search itself is the palette's (palette_agents.go).
 
 import (
 	"strings"
@@ -51,9 +51,10 @@ func hdsSearchMatch(query string, hay ...string) bool {
 	return true
 }
 
-// hdsConvHay is what a chat is found by.
+// hdsConvHay is what a chat is found by. The terminal's title is among it:
+// a chat someone named still goes by it where the name isn't known.
 func hdsConvHay(snap herdr.Snapshot, cv herdr.Conversation) []string {
-	hay := []string{cv.Title, herdr.LatestTask(cv.Pane, cv.Title), herdr.PaneAgentLabel(cv.Pane), cv.Pane.Cwd, cv.Pane.SessionAgent, cv.Pane.Agent}
+	hay := []string{cv.Title, herdr.LatestTask(cv.Pane, cv.Title), cv.Pane.Title, herdr.PaneAgentLabel(cv.Pane), cv.Pane.Cwd, cv.Pane.SessionAgent, cv.Pane.Agent}
 	if ws := snap.FindWorkspace(cv.Tab.WorkspaceID); ws != nil {
 		hay = append(hay, ws.Label, ws.Machine)
 	}
